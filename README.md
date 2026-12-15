@@ -18,8 +18,9 @@ Fenix Send to PS ile aynı ağa bağlı telefon, tablet veya bilgisayarınızdan
 - **Güncel kalın:** Uygulama açılışta güncellemeleri kontrol eder. İnternet yoksa yerel dosya aktarımı çalışmaya devam eder. Yeni sürüm bulunursa dosya göndermeden önce güncellemeniz gerekir. webMAN MOD Full etkinse uygulama kurulumu başlatır. Diğer durumlarda ekranda elle kurulum adımlarını gösterir.
 
 ## Ekran Görüntüleri
-<img width="360" alt="Ekran görüntüsü 2026-12-15 115931" src="https://github.com/user-attachments/assets/80b06521-8ffb-4f15-9870-983888ac3165" />
 
+<img width="480" alt="Ekran görüntüsü 2026-12-15 142229" src="https://github.com/user-attachments/assets/65848be3-2597-48dd-971e-25e4bb0c9326" />
+<img width="480" alt="Ekran görüntüsü 2026-12-15 142147" src="https://github.com/user-attachments/assets/0010a6dd-d9ea-477f-bb70-38ffbe9b7da2" />
 
 <br/>
 
@@ -40,4 +41,5 @@ Use Fenix Send to PS to send files to your PS3 from a phone, tablet, or computer
 
 ## Screenshots
 
-<img width="360" alt="image" src="https://github.com/user-attachments/assets/bd1e3fc5-ff2f-48ad-8c55-49a372858b41" />
+<img width="480" alt="Ekran görüntüsü 2026-12-15 142236" src="https://github.com/user-attachments/assets/7a69742e-9e71-489f-93bb-53fdaa5c05b7" />
+<img width="480" alt="Ekran görüntüsü 2026-12-15 142153" src="https://github.com/user-attachments/assets/549a5544-31fc-474a-892e-aadcd8d496a2" />
