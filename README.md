@@ -19,8 +19,6 @@ Fenix Send to PS ile aynı ağa bağlı telefon, tablet veya bilgisayarınızdan
 
 <br/>
 
-## English
-
 ## Fenix Send to PS - File Transfer for PlayStation 3 (PS3)
 
 Easily transfer files to your PS3 device.
