@@ -2,8 +2,6 @@
   <img width="480" alt="Fenix Send to PS" src="https://github.com/user-attachments/assets/d14904d4-a3a3-4155-80de-34c1a1a8d3b8" />
 </p>
 
-## Türkçe
-
 ## Fenix Send to PS - PlayStation 3 (PS3) İçin Dosya Transferi
 
 PS3 cihazınıza kolayca dosya aktarın.
@@ -18,6 +16,8 @@ Fenix Send to PS ile aynı ağa bağlı telefon, tablet veya bilgisayarınızdan
 - **Paket kurun veya disk takın:** webMAN MOD Full etkinse aktarım tamamlandığında PKG dosyasını tek tıkla kurabilir, ISO dosyasını disk olarak takabilirsiniz. PKG’yi elle kurmak için PS3 ana menüsünde **Oyun → Paket Yöneticisi → Paket Dosyalarını Kur → PS3 Sistem Depolaması** yolunu izleyin.
 - **Dili değiştirin:** Uygulama ve tarayıcı ekranında Türkçe ile İngilizce arasında geçiş yapabilirsiniz.
 - **Güncel kalın:** Uygulama açılışta güncellemeleri kontrol eder. İnternet yoksa yerel dosya aktarımı çalışmaya devam eder. Yeni sürüm bulunursa dosya göndermeden önce güncellemeniz gerekir. webMAN MOD Full etkinse uygulama kurulumu başlatır. Diğer durumlarda ekranda elle kurulum adımlarını gösterir.
+
+<br/>
 
 ## English
 
