@@ -1,0 +1,5 @@
+FENIX-UPDATE-2
+version=01.00
+pkg=https://github.com/rhntn/FenixSendToPS/releases/download/v01.00/Fenix-Send-to-PS-PS3-v01.00.pkg
+size=942560
+sha256=f04b22ac4ecc97be0de52b3e6e14c2c1be5763ddd041c7cb7227bc8ecaf0941d
