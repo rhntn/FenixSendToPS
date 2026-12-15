@@ -1,5 +1,5 @@
 <p align="center">
-  <img width="480" alt="Fenix Send to PS" src="fenix-send-to-ps.png">
+  <img width="480" alt="Fenix Send to PS" src="https://github.com/user-attachments/assets/d14904d4-a3a3-4155-80de-34c1a1a8d3b8" />
 </p>
 
 ## Fenix Send to PS - PlayStation 3 (PS3) İçin Dosya Transferi
