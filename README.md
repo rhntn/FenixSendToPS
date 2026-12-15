@@ -2,13 +2,13 @@
   <img width="480" alt="Fenix Send to PS" src="https://github.com/user-attachments/assets/d14904d4-a3a3-4155-80de-34c1a1a8d3b8" />
 </p>
 
+## Türkçe
+
 ## Fenix Send to PS - PlayStation 3 (PS3) İçin Dosya Transferi
 
 PS3 cihazınıza kolayca dosya aktarın.
 
 [Son sürümü indir](https://github.com/rhntn/FenixSendToPS/releases/latest)
-
-## Türkçe
 
 Fenix Send to PS ile aynı ağa bağlı telefon, tablet veya bilgisayarınızdan PS3’e dosya gönderebilirsiniz.
 
