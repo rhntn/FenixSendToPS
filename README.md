@@ -44,9 +44,3 @@ Use Fenix Send to PS to send files to your PS3 from a phone, tablet, or computer
 
 <img height="280" alt="1" src="https://github.com/user-attachments/assets/3d57b307-5406-48dc-ac0c-d088073227dd" />
 <img height="280" alt="1" src="https://github.com/user-attachments/assets/41690b85-b442-4e4f-96fd-683018de1f89" />
- 
-## Kaynak kodu / Source code
-
-PS3 kaynak kodu `source/` klasöründe, düzenlenebilir web arayüzü `web/index.html` dosyasında yer alıyor. Derleme ve bağımlılıklar [BUILD.md](BUILD.md) dosyasında.
-
-The PS3 sources are in `source/`, and the editable web UI is in `web/index.html`. See [BUILD.md](BUILD.md) for build instructions and dependencies.
