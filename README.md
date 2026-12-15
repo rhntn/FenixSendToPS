@@ -19,8 +19,8 @@ Fenix Send to PS ile aynı ağa bağlı telefon, tablet veya bilgisayarınızdan
 
 ## Ekran Görüntüleri
 
-<img width="480" alt="Ekran görüntüsü 2026-12-15 142229" src="https://github.com/user-attachments/assets/65848be3-2597-48dd-971e-25e4bb0c9326" />
-<img width="480" alt="Ekran görüntüsü 2026-12-15 142147" src="https://github.com/user-attachments/assets/0010a6dd-d9ea-477f-bb70-38ffbe9b7da2" />
+<img height="280" alt="1" src="https://github.com/user-attachments/assets/b54db621-63a7-45d5-a312-bd5164f1f9f9" />
+<img height="280" alt="1" src="https://github.com/user-attachments/assets/2c3efcd3-d75f-479c-952f-e7328b2e0a75" />
 
 <br/>
 
@@ -41,5 +41,6 @@ Use Fenix Send to PS to send files to your PS3 from a phone, tablet, or computer
 
 ## Screenshots
 
-<img width="480" alt="Ekran görüntüsü 2026-12-15 142236" src="https://github.com/user-attachments/assets/7a69742e-9e71-489f-93bb-53fdaa5c05b7" />
-<img width="480" alt="Ekran görüntüsü 2026-12-15 142153" src="https://github.com/user-attachments/assets/549a5544-31fc-474a-892e-aadcd8d496a2" />
+<img height="280" alt="1" src="https://github.com/user-attachments/assets/55bd75f2-ffe6-4a4e-b1ea-1ece5f1752d3" />
+<img height="280" alt="2" src="https://github.com/user-attachments/assets/2b9d06b4-844e-49cd-8d15-a34a7807620f" />
+
