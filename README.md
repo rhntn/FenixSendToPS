@@ -2,9 +2,9 @@
   <img width="480" alt="Fenix Send to PS" src="fenix-send-to-ps.png">
 </p>
 
-# Fenix Send to PS
+# Fenix Send to PS - PlayStation 3 (PS3) İçin Ağdan Dosya Gönderimi Uygulaması
 
-[Son sürümü indir / Download the latest release](https://github.com/rhntn/FenixSendToPS/releases/latest)
+[Son sürümü indir](https://github.com/rhntn/FenixSendToPS/releases/latest)
 
 ## Türkçe
 
@@ -18,6 +18,10 @@ Fenix Send to PS ile aynı ağa bağlı telefon, tablet veya bilgisayarınızdan
 - **Güncel kalın.** Uygulama açılışta güncellemeleri kontrol eder. İnternet yoksa yerel dosya aktarımı çalışmaya devam eder. Yeni sürüm bulunursa dosya göndermeden önce güncellemeniz gerekir. webMAN MOD Full etkinse uygulama kurulumu başlatır. Diğer durumlarda ekranda elle kurulum adımlarını gösterir.
 
 ## English
+
+# Fenix Send to PS - Network File Transfer Application for PlayStation 3 (PS3)
+
+[Download the latest release](https://github.com/rhntn/FenixSendToPS/releases/latest)
 
 Use Fenix Send to PS to send files to your PS3 from a phone, tablet, or computer on the same network.
 
