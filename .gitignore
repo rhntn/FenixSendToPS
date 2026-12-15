@@ -1,0 +1,6 @@
+dist/
+build/
+*.elf
+*.self
+*.pkg
+*.log
