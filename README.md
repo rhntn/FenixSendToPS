@@ -17,6 +17,10 @@ Fenix Send to PS ile aynı ağa bağlı telefon, tablet veya bilgisayarınızdan
 - **Dili değiştirin:** Uygulama ve tarayıcı ekranında Türkçe ile İngilizce arasında geçiş yapabilirsiniz.
 - **Güncel kalın:** Uygulama açılışta güncellemeleri kontrol eder. İnternet yoksa yerel dosya aktarımı çalışmaya devam eder. Yeni sürüm bulunursa dosya göndermeden önce güncellemeniz gerekir. webMAN MOD Full etkinse uygulama kurulumu başlatır. Diğer durumlarda ekranda elle kurulum adımlarını gösterir.
 
+## Ekran Görüntüleri
+<img width="360" alt="Ekran görüntüsü 2026-12-15 115931" src="https://github.com/user-attachments/assets/80b06521-8ffb-4f15-9870-983888ac3165" />
+
+
 <br/>
 
 ## Fenix Send to PS - File Transfer for PlayStation 3 (PS3)
@@ -33,3 +37,7 @@ Use Fenix Send to PS to send files to your PS3 from a phone, tablet, or computer
 - **Install a package or mount a disc.** With webMAN MOD Full enabled, you can install a PKG or mount an ISO in one click after the transfer. To install a PKG manually, open **Game → Package Manager → Install Package Files → PS3 System Storage** from the PS3 home menu.
 - **Switch languages:** You can switch between Turkish and English in both the app and the browser.
 - **Stay up to date:** The app checks for updates on startup. Local file transfers still work without internet access. If a new version is available, install it before sending files. With webMAN MOD Full enabled, the app starts the installation. Otherwise, it shows you how to install the package manually.
+
+## Screenshots
+
+<img width="360" alt="image" src="https://github.com/user-attachments/assets/bd1e3fc5-ff2f-48ad-8c55-49a372858b41" />
