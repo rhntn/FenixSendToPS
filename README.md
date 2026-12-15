@@ -23,7 +23,7 @@ Fenix Send to PS ile aynı ağa bağlı telefon, tablet veya bilgisayarınızdan
 <img height="280" alt="1" src="https://github.com/user-attachments/assets/6b93ee8d-24dd-4b78-8751-67bbf210e6b0" />
 
 
-<br/>
+<br/><br/>
 
 ## Fenix Send to PS - File Transfer for PlayStation 3 (PS3)
 
