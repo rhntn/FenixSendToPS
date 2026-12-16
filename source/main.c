@@ -1206,6 +1206,8 @@ int main(int argc, char *argv[])
     uint64_t last_frame = 0;
 
     while (g_running) {
+        sysUtilCheckCallback();
+        if (!g_running) break;
         if (sys_time_get_system_time() - check_started > 7000000) update_allow_offline();
         int update = update_state();
         if (update == UPDATE_NONE && !listener_started) {
@@ -1221,7 +1223,6 @@ int main(int argc, char *argv[])
             webman_prompted = 1;
             if (webman_state() == WM_ABSENT) { webman_back = 0; menu = 3; }
         }
-        sysUtilCheckCallback();
 
         memset(&padinfo, 0, sizeof(padinfo));
         ioPadGetInfo(&padinfo);
@@ -1264,6 +1265,8 @@ int main(int argc, char *argv[])
     }
 
     stop_listening();
+    update_stop();
+    webman_stop();
     for (int group = 0; group < FILE_GROUPS; ++group) {
         ReceivedFile *file = received_files[group].first;
         while (file) {
@@ -1275,8 +1278,6 @@ int main(int argc, char *argv[])
     if (g_fenix_logo) gfx_free_texture(g_fenix_logo);
     gfx_shutdown();
     sysMutexDestroy(g_lock);
-    update_stop();
-    webman_stop();
     netCtlTerm();
     netDeinitialize();
     sysModuleUnload(SYSMODULE_NETCTL);

@@ -93,6 +93,13 @@ int gfx_init(const char *font_regular, const char *font_bold)
     /* carve glyph slots out of ya2d's static texture area, 128-byte aligned */
     uintptr_t p = (uintptr_t)ya2d_texturePointer;
     p = (p + 127) & ~(uintptr_t)127;
+    uintptr_t base = (uintptr_t)ya2d_textureMem;
+    const size_t glyph_bytes = (size_t)GLYPH_SLOTS * GLYPH_SLOT * GLYPH_SLOT * sizeof(uint32_t);
+    if (!base || p < base || glyph_bytes > YA2D_RSX_STATIC_MEMORY_SIZE ||
+        p - base > YA2D_RSX_STATIC_MEMORY_SIZE - glyph_bytes) {
+        gfx_shutdown();
+        return 0;
+    }
     for (int i = 0; i < GLYPH_SLOTS; i++) {
         glyphs[i].pix = (uint32_t *)p;
         glyphs[i].offset = tiny3d_TextureOffset((void *)p);
@@ -179,6 +186,7 @@ void gfx_end_frame(void)
 
 void gfx_shutdown(void)
 {
+    if (shot_thr_on) { u64 rv; sysThreadJoin(shot_thr, &rv); shot_thr_on = 0; }
     for (unsigned i = 0; i < STORE_ICON_COUNT; ++i) {
         if (store_icons[i]) gfx_free_texture(store_icons[i]);
         store_icons[i] = NULL;

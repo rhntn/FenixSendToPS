@@ -1,20 +1,26 @@
-# Building Fenix Send to PS for PS3
+# Fenix Send to PS 01.09: PS3 derlemesi
 
-This tree contains the 01.08 PS3 source, browser UI, package resources, icons, fonts and the TLS wrapper.
+01.09 sürümündeki kaynaklar ve arayüz varlıkları. 01.09, klasik PSL1GHT ile
+PowerPC GCC 13.2.0 kullanır. PSL1GHT portlibs tarafında ya2d, tiny3d, font3d,
+FreeType, zlib ve standart PS3 kütüphaneleri gerekir. PKG oluşturma için
+PS3DK 0.37.8 host araçları gerekir. BearSSL kaynakları dış bağımlılıktır ve
+arşive dahil değildir.
 
-## Build on Windows
+Bash üzerinde `PS3DEV` (PSL1GHT/ps3dev kök dizini), `PS3_PKG_TOOLS`
+(PS3DK host araçlarının bin dizini) ve `BEARSSL_SOURCE` (BearSSL kaynak dizini)
+değişkenlerini ayarlayıp `bash build-psl1ght.sh` çalıştırın.
+Çıktı `build/Fenix-Send-to-PS-PS3-01.09.pkg` dosyasıdır.
 
-The 01.08 release was built with PS3DK 0.37.8 and ya2d_ps3 at commit `cd1dfd05d578d7d2d955b1fd095b58d2ce70af69`. Run `build-windows.ps1` with `-Sdk` pointing to the SDK directory and `-Ya2d` pointing to the dependency's `libya2d` directory. `-Output` sets the output location and defaults to `dist`. The script produces a debug PKG and a finalized PS3 HEN PKG.
+Yayın derlemesinde kullanılan girdi arşivlerinin SHA-256 değerleri;
 
-- [PS3DK](https://github.com/FirebirdTA01/PS3DK)
-- [ya2d_ps3 revision](https://github.com/bucanero/ya2d_ps3/tree/cd1dfd05d578d7d2d955b1fd095b58d2ce70af69)
+- ps3dev/PSL1GHT SDK: `1d4a518cd0afc05dd75246d71ca016d8f8aa918ba3ec452ba92b865137afe054`
+- BearSSL: `6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14`
 
-The prebuilt PowerPC TLS archive is in `lib/`. To rebuild it with [BearSSL 0.6](https://bearssl.org/bearssl-0.6.tar.gz), pass the SDK directory, extracted BearSSL directory and an output directory to `build-tls.ps1` using `-Sdk`, `-BearSslSource` and `-Output`. Copy the resulting `libfenix_tls.a` to `lib/`.
+Farklı araç veya kütüphane sürümleri aynı ikiliyi üretmeyebilir. Fiziksel PS3
+açılış testi henüz doğrulanmadı.
 
-Edit `web/index.html` to change the browser UI, then run `node tools/embed-web.cjs` to update the embedded page. The console UI is in `source/main.c` and `source/gfx.c`. Package resources are in `pkgfiles/`, and `branding/` contains the logo assets. Third-party notices are kept alongside their assets.
-
-The PSL1GHT Makefile is retained for reference. The Windows script is the verified release build.
-
-## Türkçe
-
-01.08 kaynak kodu, web arayüzü ve paket varlıkları bu depoda. Windows’ta `build-windows.ps1` betiğine PS3DK konumunu `-Sdk`, ya2d_ps3 içindeki `libya2d` konumunu `-Ya2d` ile verin. Çıktı konumunu `-Output` ile değiştirebilirsiniz. Web arayüzünü `web/index.html` dosyasında düzenleyip `node tools/embed-web.cjs` ile pakete gömülecek başlığı güncelleyin.
+Bu arşivin derleme betiğiyle elde edilen, paketleme öncesi bağlanmış
+`fenix.elf` dosyası yayın derlemesindeki ELF ile bayt bayt eşleşti.
+ELF SHA-256: `5ba2f0cf8063e8d0f6f51755dec93a914e9a6867ce96cc3a88e8655fc5f77ea9`.
+Yeniden oluşan PKG'nin SHA-256 değeri ise yayın PKG'siyle aynı değildir;
+karşılaştırmada paket içindeki tek farklı girdi EBOOT.BIN oldu.

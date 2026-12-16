@@ -1,4 +1,8 @@
 #include <ya2d/ya2d_main.h>
+#include <stdint.h>
+
+_Static_assert(YA2D_RSX_STATIC_MEMORY_SIZE + YA2D_RSX_DYNAMIC_MEMORY_SIZE == YA2D_RSX_TEXTURE_MEMORY,
+               "ya2d texture partitions must fit the allocation");
 
 /* Variables */
     //ya2d
@@ -13,19 +17,19 @@
     {
         if(ya2d_inited) return 1;
         
-		
+		if (ioPadInit(7) != 0) return 0;
 	//Tiny 3D
-			if (tiny3d_Init(YA2D_VERTEX_BUFFER_MEMORY) < 0) return 0;
+			if (tiny3d_Init(YA2D_VERTEX_BUFFER_MEMORY) < 0) { ioPadEnd(); return 0; }
 			tiny3d_UserViewport(1, 0, 0, // 2D position
 				(float) (Video_Resolution.width / 848.0f),  (float) (Video_Resolution.height / 512.0f),   // 2D scale
 				(float) (Video_Resolution.width / 1920.0f), (float) (Video_Resolution.height / 1080.0f)); // 3D scale
 			
-			ya2d_textureMem = tiny3d_AllocTexture(12 * 1024 * 1024); 
-			if (!ya2d_textureMem) { tiny3d_Exit(); return 0; }
-            ya2d_texturePointer = ya2d_textureMem;
+			ya2d_textureMem = tiny3d_AllocTexture(YA2D_RSX_TEXTURE_MEMORY);
+			if (!ya2d_textureMem) { tiny3d_Exit(); ioPadEnd(); return 0; } 
+			ya2d_texturePointer = ya2d_textureMem;
 			
 			//Init dynamic memory
-				init_valloc((u64)(uintptr_t)((u8 *)ya2d_textureMem + YA2D_RSX_STATIC_MEMORY_SIZE), 4 * 1024 * 1024);
+				init_valloc((u64)(uintptr_t)((u8 *)ya2d_textureMem + YA2D_RSX_STATIC_MEMORY_SIZE), (u64)YA2D_RSX_DYNAMIC_MEMORY_SIZE);
 			
 			//Load default font
 				ResetFont();
@@ -40,8 +44,7 @@
 			sysModuleLoad(SYSMODULE_PNGDEC);
 			sysModuleLoad(SYSMODULE_JPGDEC);
 			
-		ioPadInit(7);
-            ya2d_inited = 1;
+		ya2d_inited = 1;
         return 1;
     }
 

@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h>
-#define FENIX_SEND_VERSION "01.08"
+#define FENIX_SEND_VERSION "01.09"
 enum { UPDATE_CHECKING, UPDATE_NONE, UPDATE_FETCHING, UPDATE_READY, UPDATE_FAILED, UPDATE_HANDOFF };
 void update_start(void);
 void update_allow_offline(void);
