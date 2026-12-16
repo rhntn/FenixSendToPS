@@ -1,6 +1,6 @@
-# Fenix Send to PS 01.11: PS3 derlemesi
+# Fenix Send to PS 01.12: PS3 derlemesi
 
-Fenix Send to PS 01.11, klasik PSL1GHT ile
+Fenix Send to PS 01.12, klasik PSL1GHT ile
 PowerPC GCC 13.2.0 kullanır. PSL1GHT portlibs tarafında ya2d, tiny3d, font3d,
 FreeType, zlib ve standart PS3 kütüphaneleri gerekir. PKG oluşturma için
 PS3DK 0.37.8 host araçları gerekir. BearSSL kaynakları dış bağımlılıktır ve
@@ -9,7 +9,7 @@ arşive dahil değildir.
 Bash üzerinde `PS3DEV` (PSL1GHT/ps3dev kök dizini), `PS3_PKG_TOOLS`
 (PS3DK host araçlarının bin dizini) ve `BEARSSL_SOURCE` (BearSSL kaynak dizini)
 değişkenlerini ayarlayıp temiz bir çalışma dizininde `bash build-psl1ght.sh` çalıştırın.
-Çıktı `build/Fenix-Send-to-PS-PS3-01.11.pkg` dosyasıdır.
+Çıktı `build/Fenix-Send-to-PS-PS3-01.12.pkg` dosyasıdır.
 
 ## Grafik başlatma ve açılış kaydı
 

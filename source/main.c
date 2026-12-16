@@ -846,12 +846,27 @@ static void draw_flag(float x, float y, int tr)
 {
     uint32_t red = RGBA8(210, 35, 54, 255), white = RGBA8(255, 255, 255, 255);
     uint32_t blue = RGBA8(34, 53, 112, 255);
-    gfx_rect(x, y, 24, 15, tr ? red : blue);
     if (tr) {
-        gfx_circle(x + 8.5f, y + 7.5f, 4.5f, white);
-        gfx_circle(x + 10.f, y + 7.f, 3.6f, red);
-        gfx_circle(x + 16, y + 7.5f, 1.4f, white);
+        /* 24 x 16, with the left point of the star facing the crescent. */
+        static const float star[10][2] = {
+            {11.1333f, 8.0000f}, {12.5153f, 7.5510f},
+            {12.5153f, 6.0979f}, {13.3694f, 7.2735f},
+            {14.7514f, 6.8244f}, {13.8973f, 8.0000f},
+            {14.7514f, 9.1756f}, {13.3694f, 8.7265f},
+            {12.5153f, 9.9021f}, {12.5153f, 8.4490f},
+        };
+        const uint32_t flag_red = RGBA8(227, 10, 23, 255);
+        y -= 0.5f;
+        gfx_rect(x, y, 24, 16, flag_red);
+        gfx_circle(x + 8, y + 8, 4, white);
+        gfx_circle(x + 9, y + 8, 3.2f, flag_red);
+        for (int i = 0; i < 10; ++i) {
+            const float *a = star[i], *b = star[(i + 1) % 10];
+            gfx_triangle(x + 197.0f / 15.0f, y + 8, x + a[0], y + a[1],
+                         x + b[0], y + b[1], white);
+        }
     } else {
+        gfx_rect(x, y, 24, 15, blue);
         gfx_line(x + 1, y + 1, x + 23, y + 14, 2, white);
         gfx_line(x + 1, y + 14, x + 23, y + 1, 2, white);
         gfx_rect(x + 9, y, 6, 15, white);
