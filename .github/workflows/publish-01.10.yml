@@ -1,0 +1,201 @@
+name: Publish Fenix Send to PS 01.10
+
+on:
+  push:
+    branches: ['ci/psl1ght-01.10']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fenix-send-to-ps-release-01.10
+  cancel-in-progress: false
+
+env:
+  RELEASE_VERSION: '01.10'
+  PACKAGE_NAME: Fenix-Send-to-PS-PS3-01.10.pkg
+  EXPECTED_SOURCE_SHA: 8540d0f8764aee803f68d2b0efbf7efd2d23a167
+  BASE_SHA: ceb005bdc4f11d26b92e9d45da4e2754d82367b2
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      source: ${{ steps.package.outputs.source }}
+      digest: ${{ steps.package.outputs.digest }}
+      size: ${{ steps.package.outputs.size }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Download pinned build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          deps="$RUNNER_TEMP/fenix-deps"
+          mkdir -p "$deps"
+          cd "$deps"
+          curl --proto '=https' --fail --location --silent --show-error --retry 3 \
+            'https://github.com/ps3dev/ps3dev/releases/download/nightly-2026-11-16/ps3dev-linux-X64.tar.gz' -o psl1ght.tar.gz
+          curl --proto '=https' --fail --location --silent --show-error --retry 3 \
+            'https://github.com/FirebirdTA01/PS3DK/releases/download/v0.37.8/ps3-sdk-tools-v0.37.8-linux-x86_64.tar.xz' -o pkg-tools.tar.xz
+          curl --proto '=https' --fail --location --silent --show-error --retry 3 \
+            'https://www.bearssl.org/bearssl-0.6.tar.gz' -o bearssl.tar.gz
+          sha256sum --check <<'HASHES'
+          1d4a518cd0afc05dd75246d71ca016d8f8aa918ba3ec452ba92b865137afe054  psl1ght.tar.gz
+          a9d2c4fbdea0a7597624a069a46548fbd2ba30bbd6119956834f8f77bbe8109d  pkg-tools.tar.xz
+          6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14  bearssl.tar.gz
+          HASHES
+          mkdir psl1ght pkg-tools bearssl
+          tar -xzf psl1ght.tar.gz -C psl1ght
+          tar -xJf pkg-tools.tar.xz -C pkg-tools
+          tar -xzf bearssl.tar.gz -C bearssl
+
+      - name: Build and validate the classic PSL1GHT PKG
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_commit=$(git rev-parse HEAD^)
+          test "$source_commit" = "$EXPECTED_SOURCE_SHA"
+          test "$(git rev-parse "$source_commit^")" = "$BASE_SHA"
+          git checkout --detach "$source_commit"
+          node tools/embed-web.cjs
+          git diff --exit-code -- include/fenix_brand.h
+
+          deps="$RUNNER_TEMP/fenix-deps"
+          ppu_gcc=$(find "$deps/psl1ght" -path '*/ppu/bin/ppu-gcc' -print -quit)
+          sfo=$(find "$deps/pkg-tools" -path '*/bin/sfo' -print -quit)
+          bearssl_header=$(find "$deps/bearssl" -path '*/inc/bearssl.h' -print -quit)
+          test -x "$ppu_gcc" && test -x "$sfo" && test -f "$bearssl_header"
+          export PS3DEV="$(dirname "$(dirname "$(dirname "$ppu_gcc")")")"
+          export PS3_PKG_TOOLS="$(dirname "$sfo")"
+          export BEARSSL_SOURCE="$(dirname "$(dirname "$bearssl_header")")"
+          test "$("$ppu_gcc" -dumpfullversion)" = '13.2.0'
+          bash build-psl1ght.sh
+
+          python3 - <<'PY'
+          from pathlib import Path
+          from struct import unpack_from
+          from xml.etree import ElementTree
+          import os
+
+          version = os.environ["RELEASE_VERSION"]
+          values = {item.attrib["name"]: item.text.strip()
+                    for item in ElementTree.parse("sfo.xml").getroot()}
+          assert values["APP_VER"] == values["VERSION"] == version
+          assert f'#define FENIX_SEND_VERSION "{version}"' in Path("include/send_update.h").read_text()
+          pkg = Path("build") / os.environ["PACKAGE_NAME"]
+          with pkg.open("rb") as file:
+              header = file.read(0x80)
+          assert header[:8] == bytes.fromhex("7F504B4780000001"), "Expected a finalized PKG"
+          assert header[0x30:0x60].rstrip(b"\0") == b"UP0001-PSDROP001_00-0000000000000000"
+          assert unpack_from(">Q", header, 0x18)[0] == pkg.stat().st_size
+          elf = Path("build/fenix.elf").read_bytes()
+          assert elf[:6] == b"\x7fELF\x02\x02" and elf[18:20] == b"\x00\x15"
+          print("PS3 title, version, ELF architecture, and finalized PKG validated.")
+          PY
+
+          pkg="build/$PACKAGE_NAME"
+          printf 'source=%s\ndigest=%s\nsize=%s\n' \
+            "$source_commit" "$(sha256sum "$pkg" | cut -d' ' -f1)" "$(stat -c '%s' "$pkg")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fenix-send-to-ps-01.10-pkg
+          path: build/Fenix-Send-to-PS-PS3-01.10.pkg
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: fenix-send-to-ps-01.10-pkg
+
+      - name: Publish the verified package and point the updater to it
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.build.outputs.source }}
+          PACKAGE_SHA: ${{ needs.build.outputs.digest }}
+          PACKAGE_SIZE: ${{ needs.build.outputs.size }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = 'rhntn/FenixSendToPS'
+          printf '%s  %s\n' "$PACKAGE_SHA" "$PACKAGE_NAME" | sha256sum --check
+          test "$(stat -c '%s' "$PACKAGE_NAME")" = "$PACKAGE_SIZE"
+
+          repo="repos/$GITHUB_REPOSITORY"
+          current=$(gh api "$repo/git/ref/heads/main" --jq '.object.sha')
+          [[ "$current" == "$BASE_SHA" || "$current" == "$SOURCE_SHA" ]]
+          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          ## Türkçe
+
+          - XMB’ye dönüşte ağ işlemleri iptal ediliyor ve bekleme süresi sınırlandırılıyor.
+          - PS3’ün IP adresi değiştiğinde QR kod ve tarayıcı adresi yenileniyor. Ağ dinleyicisi açılmazsa yeniden deneniyor.
+          - Yavaş bir bağlantı sürerken diğer tarayıcı istekleri yanıtlanabiliyor.
+          - Üzerine yazarken kesilen aktarım, tarayıcı yeniden açıldığında aynı dosyayla kaldığı yerden devam edebiliyor.
+          - webMAN MOD isteği teslim aldığını doğruladığında uygulama XMB’ye dönüyor.
+          - Dinamik grafik belleği bütçesi 4 MiB olarak sabitlendi.
+
+          Paket klasik PSL1GHT ve GCC 13.2.0 ile derlendi.
+
+          ## English
+
+          - The app cancels network operations and limits how long it waits when returning to the XMB.
+          - The QR code and browser address update when the PS3 IP address changes. The app retries if its network listener fails to start.
+          - Other browser requests can be served while a slow connection is active.
+          - An interrupted overwrite can resume with the same file after reopening the browser.
+          - The app returns to the XMB once webMAN MOD acknowledges receipt of the request.
+          - The dynamic graphics memory budget is fixed at 4 MiB.
+
+          The package was built with classic PSL1GHT and GCC 13.2.0.
+          NOTES
+
+          if ! gh release view "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" --json tagName >/dev/null 2>&1; then
+            gh release create "$RELEASE_VERSION" "$PACKAGE_NAME" --repo "$GITHUB_REPOSITORY" \
+              --target "$SOURCE_SHA" --draft --title "Fenix Send to PS - PS3-$RELEASE_VERSION" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
+
+          release=$(gh api "$repo/releases" --jq '.[] | select(.tag_name == "01.10") | .id')
+          test -n "$release"
+          test "$(gh api "$repo/releases/$release" --jq .target_commitish)" = "$SOURCE_SHA"
+          for attempt in 1 2 3 4 5; do
+            digest=$(gh api "$repo/releases/$release/assets" --jq '.[] | select(.name == "Fenix-Send-to-PS-PS3-01.10.pkg") | .digest')
+            if [[ "$digest" == "sha256:$PACKAGE_SHA" ]]; then break; fi
+            sleep 2
+          done
+          test "$digest" = "sha256:$PACKAGE_SHA"
+
+          if [[ "$current" != "$SOURCE_SHA" ]]; then
+            gh api "$repo/git/refs/heads/main" --method PATCH -f sha="$SOURCE_SHA" -F force=false --silent
+          fi
+          gh release edit "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          tag_sha=$(gh api "$repo/git/ref/tags/$RELEASE_VERSION" --jq '.object.sha')
+          test "$tag_sha" = "$SOURCE_SHA"
+
+          address="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_VERSION/$PACKAGE_NAME"
+          curl --proto '=https' --fail --location --silent --show-error --retry 4 "$address" -o "$RUNNER_TEMP/published.pkg"
+          printf '%s  %s\n' "$PACKAGE_SHA" "$RUNNER_TEMP/published.pkg" | sha256sum --check
+
+          manifest=$(printf 'FENIX-UPDATE-2\nversion=%s\npkg=%s\nsize=%s\nsha256=%s\n' \
+            "$RELEASE_VERSION" "$address" "$PACKAGE_SIZE" "$PACKAGE_SHA" | base64 -w0)
+          metadata=$(gh api "$repo/contents/update.txt?ref=main")
+          previous=$(jq -r .sha <<<"$metadata")
+          old_manifest=$(jq -r .content <<<"$metadata" | tr -d '\n')
+          if [[ "$manifest" != "$old_manifest" ]]; then
+            gh api "$repo/contents/update.txt" --method PUT \
+              -f branch=main -f message="Point in-app update to $RELEASE_VERSION" \
+              -f sha="$previous" -f content="$manifest" --silent
+          fi
+          echo "Published and verified $address"
