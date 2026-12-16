@@ -15,6 +15,7 @@
 static const char manifest_url[] =
     "https://raw.githubusercontent.com/rhntn/FenixSendToPS/main/update.txt";
 static atomic_int state, ending;
+static atomic_int worker_done = 1;
 static atomic_uint bytes_done;
 static unsigned package_size;
 static char asset[FENIX_URL_CAPACITY];
@@ -81,7 +82,7 @@ static bool fetch_manifest(void)
 {
     FenixGitHubResponse response = {0};
     bool valid = false;
-    if (!fenix_github_get(fenix_text(manifest_url), NULL, NULL, &response) &&
+    if (!fenix_github_get(fenix_text(manifest_url), NULL, NULL, &ending, &response) &&
         response.status == 200 && response.length > 0 && response.length < 1024) {
         char manifest[1024];
         size_t pos = 0;
@@ -134,7 +135,7 @@ static bool fetch_package(void)
     memcpy(address, asset, sizeof(address));
     for (unsigned i = 0; i < 8 && !atomic_load(&ending); ++i) {
         FenixGitHubResponse response = {0};
-        int error = fenix_github_get(fenix_text(address), NULL, NULL, &response);
+        int error = fenix_github_get(fenix_text(address), NULL, NULL, &ending, &response);
         if (!error && response.status >= 300 && response.status < 400) {
             char location[FENIX_URL_CAPACITY];
             uint8_t next[FENIX_URL_CAPACITY] = {0};
@@ -157,16 +158,14 @@ static bool fetch_package(void)
 
 static void worker(void *retry)
 {
+    bool download = retry != NULL;
     if (!retry) {
         bool newer = fetch_manifest();
         int checking = UPDATE_CHECKING;
-        if (!atomic_compare_exchange_strong(&state, &checking, newer ? UPDATE_FETCHING : UPDATE_NONE) || !newer) {
-            sysThreadExit(0);
-            return;
-        }
+        download = atomic_compare_exchange_strong(&state, &checking, newer ? UPDATE_FETCHING : UPDATE_NONE) && newer;
     }
-    if (!fetch_package()) atomic_store(&state, UPDATE_FAILED);
-    else atomic_store(&state, UPDATE_READY);
+    if (download) atomic_store(&state, fetch_package() ? UPDATE_READY : UPDATE_FAILED);
+    atomic_store(&worker_done, 1);
     sysThreadExit(0);
 }
 
@@ -178,11 +177,18 @@ static void finish(void)
         joinable = false;
     }
 }
-void update_start(void)
+static void start(bool retry)
 {
-    joinable = !sysThreadCreate(&thread, worker, NULL, 1500, 0x18000, THREAD_JOINABLE, "fenix_update");
-    if (!joinable) atomic_store(&state, UPDATE_NONE);
+    atomic_store(&worker_done, 0);
+    joinable = !sysThreadCreate(&thread, worker, retry ? (void *)1 : NULL, 1500, 0x18000, THREAD_JOINABLE, "fenix_update");
+    if (!joinable) {
+        atomic_store(&state, retry ? UPDATE_FAILED : UPDATE_NONE);
+        atomic_store(&worker_done, 1);
+    }
 }
+
+void update_start(void) { start(false); }
+
 void update_allow_offline(void)
 {
     int checking = UPDATE_CHECKING;
@@ -194,8 +200,7 @@ void update_retry(void)
     finish();
     atomic_store(&bytes_done, 0);
     atomic_store(&state, UPDATE_FETCHING);
-    joinable = !sysThreadCreate(&thread, worker, (void *)1, 1500, 0x18000, THREAD_JOINABLE, "fenix_update_retry");
-    if (!joinable) atomic_store(&state, UPDATE_FAILED);
+    start(true);
 }
 int update_state(void) { return atomic_load(&state); }
 unsigned update_percent(void)
@@ -209,7 +214,17 @@ unsigned update_percent(void)
 const char *update_package(void) { return "Fenix-Send-to-PS-PS3-Update.pkg"; }
 void update_install(void)
 {
-    if (update_state() == UPDATE_READY && webman_state() == WM_ACTIVE && webman_action(UPDATE_PATH, true))
+    if (update_state() == UPDATE_READY && webman_action_start(UPDATE_PATH, true))
         atomic_store(&state, UPDATE_HANDOFF);
 }
-void update_stop(void) { atomic_store(&ending, 1); finish(); }
+
+bool update_handoff_accepted(void)
+{
+    int action = webman_action_state();
+    if (action == WM_ACTION_FAILED) atomic_store(&state, UPDATE_READY);
+    return action == WM_ACTION_ACCEPTED;
+}
+
+void update_cancel(void) { atomic_store(&ending, 1); }
+bool update_stopped(void) { return atomic_load(&worker_done) != 0; }
+void update_stop(void) { finish(); }

@@ -3,6 +3,7 @@
 #include <sys/timer.h>
 #include "text.h"
 #include "fx_tls.h"
+#include "net_io.h"
 
 #include <net/net.h>
 #include <netdb.h>
@@ -14,7 +15,7 @@
 #include <sys/sys_time.h>
 #include <time.h>
 
-enum { IO_TIMEOUT_MS = 5000, CONNECT_TIMEOUT_MS = 2500, MAX_ADDRESSES = 8 };
+enum { IO_TIMEOUT_MS = 5000, CONNECT_TIMEOUT_MS = 2500, HEADER_TIMEOUT_MS = 9000, MAX_ADDRESSES = 8 };
 
 static int random_bytes(uint8_t *bytes, size_t size)
 {
@@ -22,49 +23,32 @@ static int random_bytes(uint8_t *bytes, size_t size)
     return_to_user_prog(int);
 }
 
-static bool retryable(int error)
+static bool still_waiting(uint64_t deadline, const atomic_int *cancel)
 {
-    return error == 4 || error == 35 || error == 36 || error == 37;
+    return (!cancel || !atomic_load(cancel)) && sys_time_get_system_time() < deadline;
 }
 
-static int wait_socket(int fd, short wanted, uint64_t start, unsigned timeout)
+static uint64_t socket_deadline(const FenixGitHubResponse *response)
 {
-    for (;;) {
-        uint64_t elapsed = (sys_time_get_system_time() - start) / 1000;
-        if (elapsed >= timeout) { return -1; }
-        struct pollfd poll = {.fd = fd, .events = wanted};
-        int result = netPoll(&poll, 1, (int)(timeout - elapsed));
-        if (result == 1) { return poll.revents; }
-        if (result >= 0 || net_errno != 4) { return -1; }
-    }
-}
-
-static int64_t socket_transfer(int fd, void *data, uint32_t length, bool send)
-{
-    uint64_t start = sys_time_get_system_time();
-    short event = send ? POLLOUT : POLLIN;
-    for (;;) {
-        ssize_t result = send ? netSend(fd, data, length, 0) : netRecv(fd, data, length, 0);
-        if (result >= 0) { return send && !result ? -1 : result; }
-        if (!retryable(net_errno)) { return -1; }
-        int ready = wait_socket(fd, event, start, IO_TIMEOUT_MS);
-        if (ready < 0 || (ready & (POLLERR | POLLNVAL)) || !(ready & (event | (send ? 0 : POLLHUP)))) {
-            return -1;
-        }
-    }
+    uint64_t deadline = fenix_net_deadline(IO_TIMEOUT_MS);
+    return response->header_deadline && response->header_deadline < deadline ?
+           response->header_deadline : deadline;
 }
 
 static int32_t socket_read(void *handle, uint8_t *out, uint32_t size)
 {
-    return (int32_t)socket_transfer((int)(uintptr_t)handle - 1, out, size, false);
+    const FenixGitHubResponse *response = handle;
+    return (int32_t)fenix_net_recv(response->socket, out, size, socket_deadline(response), response->cancel);
 }
 
 static int32_t socket_write(void *handle, const uint8_t *in, uint32_t size)
 {
-    return (int32_t)socket_transfer((int)(uintptr_t)handle - 1, (void *)in, size, true);
+    const FenixGitHubResponse *response = handle;
+    return fenix_net_send_all(response->socket, in, size, socket_deadline(response), response->cancel) ?
+           (int32_t)size : -1;
 }
 
-static int connect_ip(uint32_t ip)
+static int connect_ip(uint32_t ip, uint64_t deadline, const atomic_int *cancel)
 {
     int fd = netSocket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { return -1; }
@@ -73,8 +57,9 @@ static int connect_ip(uint32_t ip)
     int nonblocking = 1;
     if (!netSetSockOpt(fd, SOL_SOCKET, SO_NBIO, &nonblocking, sizeof(nonblocking))) {
         if (!netConnect(fd, (const struct sockaddr *)&remote, sizeof(remote))) { return fd; }
-        if (retryable(net_errno)) {
-            int events = wait_socket(fd, POLLOUT, sys_time_get_system_time(), CONNECT_TIMEOUT_MS);
+        if (fenix_net_retryable(net_errno)) {
+            uint64_t attempt = fenix_net_deadline(CONNECT_TIMEOUT_MS);
+            int events = fenix_net_wait(fd, POLLOUT, attempt < deadline ? attempt : deadline, cancel);
             int error = 0;
             socklen_t size = sizeof(error);
             if (events >= 0 && (events & (POLLOUT | POLLHUP | POLLERR | POLLNVAL)) == POLLOUT &&
@@ -85,11 +70,14 @@ static int connect_ip(uint32_t ip)
     return -1;
 }
 
-static int connect_host(const char *host)
+static int connect_host(const char *host, uint64_t deadline, const atomic_int *cancel)
 {
     static atomic_flag resolver = ATOMIC_FLAG_INIT;
-    while (atomic_flag_test_and_set_explicit(&resolver, memory_order_acquire)) { sys_timer_usleep(1000); }
-    const struct net_hostent *record = netGetHostByName(host);
+    while (atomic_flag_test_and_set_explicit(&resolver, memory_order_acquire)) {
+        if (!still_waiting(deadline, cancel)) return -1;
+        sys_timer_usleep(1000);
+    }
+    const struct net_hostent *record = still_waiting(deadline, cancel) ? netGetHostByName(host) : NULL;
     if (!record || record->h_addrtype != AF_INET || record->h_length != 4 || !record->h_addr_list) {
         atomic_flag_clear_explicit(&resolver, memory_order_release);
         return -1;
@@ -102,8 +90,8 @@ static int connect_host(const char *host)
         ++count;
     }
     atomic_flag_clear_explicit(&resolver, memory_order_release);
-    for (size_t i = 0; i < count; ++i) {
-        int socket = connect_ip(addresses[i]);
+    for (size_t i = 0; i < count && still_waiting(deadline, cancel); ++i) {
+        int socket = connect_ip(addresses[i], deadline, cancel);
         if (socket >= 0) { return socket; }
     }
     return -1;
@@ -223,9 +211,11 @@ static bool send_text(FxTlsSession *session, const char *text)
     return fx_tls_write(session, (const uint8_t *)text, size) == (int32_t)size;
 }
 
-int fenix_github_get(FenixBytes address, const char *range, const char *etag, FenixGitHubResponse *response)
+int fenix_github_get(FenixBytes address, const char *range, const char *etag,
+                     const atomic_int *cancel, FenixGitHubResponse *response)
 {
-    *response = (FenixGitHubResponse){.socket = -1, .length = UINT64_MAX, .remaining = UINT64_MAX};
+    *response = (FenixGitHubResponse){.socket = -1, .length = UINT64_MAX, .remaining = UINT64_MAX,
+        .header_deadline = fenix_net_deadline(HEADER_TIMEOUT_MS), .cancel = cancel};
     FenixHttpUri uri;
     if (!fenix_http_uri(address, &uri) || !uri.secure || uri.port != 443 || address.size < 10 ||
         memchr(address.data, '#', address.size)) { return -1; }
@@ -243,7 +233,7 @@ int fenix_github_get(FenixBytes address, const char *range, const char *etag, Fe
     time_t now = time(NULL);
     uint8_t seed[32];
     if (now <= 0 || random_bytes(seed, sizeof(seed))) { return -1; }
-    int fd = connect_host(uri.host);
+    int fd = connect_host(uri.host, response->header_deadline, cancel);
     if (fd < 0) { return -1; }
     response->socket = fd;
     response->active = true;
@@ -255,7 +245,7 @@ int fenix_github_get(FenixBytes address, const char *range, const char *etag, Fe
     }
     response->tls = session;
     int initialized = fx_tls_start(session, uri.host, (uint64_t)now, seed, sizeof(seed),
-                                   (void *)(uintptr_t)(fd + 1), socket_read, socket_write);
+                                    response, socket_read, socket_write);
     memset(seed, 0, sizeof(seed));
     if (!initialized && send_text(session, "GET ") && send_text(session, uri.path) && send_text(session, " HTTP/1.0\r\nHost: ") &&
         send_text(session, uri.host) && send_text(session, "\r\nAccept-Encoding: identity\r\nConnection: close\r\n") &&
@@ -263,6 +253,7 @@ int fenix_github_get(FenixBytes address, const char *range, const char *etag, Fe
         (!range || (send_text(session, "Range: ") && send_text(session, range) && send_text(session, "\r\n"))) &&
         (!etag || (send_text(session, "If-Range: ") && send_text(session, etag) && send_text(session, "\r\n"))) &&
         send_text(session, "\r\n") && !fx_tls_flush(session) && read_header(response)) {
+        response->header_deadline = 0;
         return 0;
     }
     int error = fx_tls_error(session);

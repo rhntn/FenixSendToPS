@@ -22,6 +22,7 @@
 #include <lv2/sysfs.h>
 
 #include "gfx.h"
+#include "net_io.h"
 #include "qr.h"
 #include "webman.h"
 #include "send_update.h"
@@ -29,14 +30,17 @@
 #define HTTP_PORT 8080
 #define UDP_PORT  48080
 #define IO_BUF_SZ 65536
+enum { HTTP_WORKERS = 3, HTTP_HEADER_MS = 4000, HTTP_CHUNK_MS = 60000, HTTP_IDLE_MS = 15000 };
 
 /* App state */
 static atomic_int g_running   = 1;
 static atomic_int g_listening = 0;
+static atomic_int g_stopping;
 
 static sys_mutex_t g_lock;
-static char g_ip[64] = "0.0.0.0";
-static char g_url[128] = "http://0.0.0.0:8080/";
+static char g_ip[64];
+static char g_url[128];
+static bool g_listener_failed;
 
 /* QR state */
 static uint8_t g_qr_mod[33 * 33];
@@ -47,15 +51,16 @@ static int      g_tx_active = 0;
 static uint64_t g_tx_done = 0;
 static uint64_t g_tx_total = 0;
 static int      g_rx_count = 0;
+static bool     g_file_busy;
 
 /* Sockets & threads */
 static int g_http_sock = -1;
 static int g_udp_sock  = -1;
-static sys_ppu_thread_t g_http_tid = 0;
+static sys_ppu_thread_t g_http_tid[HTTP_WORKERS];
 static sys_ppu_thread_t g_udp_tid  = 0;
-static int g_http_tid_valid = 0;
-static int g_client = -1;
-static char http_header[8192];
+static unsigned g_http_count;
+static atomic_uint g_http_done;
+static atomic_int g_udp_done;
 static uint8_t http_buffer[IO_BUF_SZ];
 static int g_udp_tid_valid  = 0;
 
@@ -123,14 +128,9 @@ static int parse_header_ci(const char *hdr, const char *key, char *out, size_t m
     return 0;
 }
 
-static void send_all(int fd, const char *data, size_t len)
+static void send_reply(int fd, const char *data, size_t len)
 {
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t n = send(fd, data + sent, len - sent, 0);
-        if (n <= 0) break;
-        sent += (size_t)n;
-    }
+    fenix_net_send_all(fd, data, len, fenix_net_deadline(5000), &g_stopping);
 }
 
 #include <math.h>
@@ -167,6 +167,7 @@ static bool scrolling_name;
 static char delete_name[241], delete_id[64];
 static int delete_result;
 static int webman_back;
+static bool console_handoff;
 
 static int file_group(const char *name)
 {
@@ -252,18 +253,30 @@ static void forget_saved_path(const char *path)
         if (!strcmp(uploaded[i].path, path)) uploaded[i].id[0] = uploaded[i].path[0] = 0;
 }
 
-static int delete_transfer(const char *name, const char *id, bool from_console)
+static void release_file_request(void)
+{
+    sysMutexLock(g_lock, 0);
+    g_file_busy = false;
+    sysMutexUnlock(g_lock);
+}
+
+static int delete_transfer(const char *name, const char *id)
 {
     int group = file_group(name), status = 404;
     sysMutexLock(g_lock, 0);
-    if (queue_active || g_tx_active > 0 || (from_console && g_client >= 0)) status = 409;
+    if (queue_active || g_tx_active > 0 || g_file_busy) status = 409;
     else for (ReceivedFile *file = received_files[group].first; file; file = file->older) {
         if (strcmp(file->name, name) || strcmp(file->id, id) || file->result == FILE_EXISTS) continue;
         char path[300];
         bool saved = file->result == FILE_SAVED;
         if (saved) snprintf(path, sizeof(path), "%s/%s", file_folders[group], file->name);
         else snprintf(path, sizeof(path), "%s/.%s.part", file_folders[group], file->id);
-        if (unlink(path) != 0 && errno != ENOENT) { status = 500; break; }
+        g_file_busy = true;
+        sysMutexUnlock(g_lock);
+        bool removed = unlink(path) == 0 || errno == ENOENT;
+        sysMutexLock(g_lock, 0);
+        g_file_busy = false;
+        if (!removed) { status = 500; break; }
         if (saved) forget_saved_path(path);
         detach_file(group, file);
         status = 200;
@@ -302,9 +315,9 @@ static void reply_offset(int fd, int status, uint64_t offset)
     int n = snprintf(body, sizeof(body), "{\"offset\":%llu}", (unsigned long long)offset);
     int h = snprintf(header, sizeof(header),
         "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-        status, status == 200 ? "OK" : status == 409 ? "Conflict" : "Error", n);
-    send_all(fd, header, h);
-    send_all(fd, body, n);
+        status, status == 200 ? "OK" : status == 409 ? "Conflict" : status == 503 ? "Service Unavailable" : "Error", n);
+    send_reply(fd, header, h);
+    send_reply(fd, body, n);
 }
 
 static int read_number(const char *text, uint64_t *out)
@@ -396,11 +409,12 @@ static void receive_file(int cfd, const char *encoded, char *header,
     sysMutexLock(g_lock, 0);
     g_tx_active = 1;
     g_tx_done = offset;
-    if (queue_active) queue_touch = sys_time_get_system_time();
+    queue_touch = sys_time_get_system_time();
     g_tx_total = total;
     sysMutexUnlock(g_lock);
 
     uint64_t remaining = length;
+    uint64_t deadline = fenix_net_deadline(HTTP_CHUNK_MS);
     int failed = 0;
     while (remaining && g_running) {
         size_t want = remaining < IO_BUF_SZ ? (size_t)remaining : IO_BUF_SZ;
@@ -411,7 +425,8 @@ static void receive_file(int cfd, const char *encoded, char *header,
             got = initial_len;
             initial_len = 0;
         } else {
-            got = recv(cfd, buffer, want, 0);
+            uint64_t idle = fenix_net_deadline(HTTP_IDLE_MS);
+            got = fenix_net_recv(cfd, buffer, want, idle < deadline ? idle : deadline, &g_stopping);
         }
         if (got <= 0) break;
         u64 written = 0;
@@ -423,7 +438,7 @@ static void receive_file(int cfd, const char *encoded, char *header,
         remaining -= written;
         sysMutexLock(g_lock, 0);
         g_tx_done = position;
-        if (queue_active) queue_touch = sys_time_get_system_time();
+        queue_touch = sys_time_get_system_time();
         sysMutexUnlock(g_lock);
     }
     if (sysFsClose(fd) != 0) failed = 1;
@@ -457,13 +472,12 @@ static void receive_file(int cfd, const char *encoded, char *header,
 
 static void handle_http_client(int cfd)
 {
-    char *hdr = http_header;
-    uint8_t *io_buf = http_buffer;
-    uint64_t started = sys_time_get_system_time();
+    char hdr[8192];
+    uint64_t deadline = fenix_net_deadline(HTTP_HEADER_MS);
     int hlen = 0;
     int hend = -1;
-    while (g_running && hlen < 8191 && sys_time_get_system_time() - started < 10000000) {
-        ssize_t n = recv(cfd, hdr + hlen, 8191 - hlen, 0);
+    while (g_running && hlen < (int)sizeof(hdr) - 1) {
+        ssize_t n = fenix_net_recv(cfd, hdr + hlen, sizeof(hdr) - 1 - hlen, deadline, &g_stopping);
         if (n <= 0) break;
         hlen += (int)n;
         hdr[hlen] = '\0';
@@ -488,25 +502,31 @@ static void handle_http_client(int cfd)
             "Content-Length: %lu\r\n"
             "Connection: close\r\n\r\n",
             (unsigned long)body_len);
-        send_all(cfd, resp_hdr, (size_t)rlen);
-        send_all(cfd, HTML_PAGE, body_len);
+        send_reply(cfd, resp_hdr, (size_t)rlen);
+        send_reply(cfd, HTML_PAGE, body_len);
     } else if (!strcmp(method, "GET") && !strcmp(uri, "/api/webman")) {
         reply_offset(cfd, 200, webman_state() == WM_ACTIVE);
     } else if (!strcmp(method, "POST") && !strcmp(uri, "/api/webman/action")) {
-        char id[64];
+        char id[64], path[300] = {0};
         int status = 404;
         hdr[hend - 2] = 0;
         if (parse_header_ci(hdr, "X-Fenix-Id", id, sizeof(id)) && strlen(id) == 63) {
-            if (g_tx_active > 0) status = 409;
+            sysMutexLock(g_lock, 0);
+            if (g_tx_active > 0 || queue_active || g_file_busy) status = 409;
             else for (unsigned n = 0; n < 128; ++n) {
                 if (strcmp(uploaded[n].id, id)) continue;
-                const char *path = uploaded[n].path;
-                bool pkg = ends_with_ci(path, ".pkg");
-                sysFSStat information;
-                if ((pkg || ends_with_ci(path, ".iso")) && !sysFsStat(path, &information))
-                    status = webman_action(path, pkg) ? 200 : 503;
+                snprintf(path, sizeof(path), "%s", uploaded[n].path);
+                g_file_busy = true;
                 break;
             }
+            sysMutexUnlock(g_lock);
+        }
+        if (*path) {
+            bool pkg = ends_with_ci(path, ".pkg");
+            sysFSStat information;
+            if ((pkg || ends_with_ci(path, ".iso")) && !sysFsStat(path, &information))
+                status = webman_action(path, pkg) ? 200 : 503;
+            if (status != 200) release_file_request();
         }
         reply_offset(cfd, status, 0);
         if (status == 200) g_running = 0;
@@ -516,7 +536,7 @@ static void handle_http_client(int cfd)
         url_decode(name, uri + 22, sizeof(name));
         int status = parse_header_ci(hdr, "X-Fenix-Id", id, sizeof(id)) &&
             strlen(id) == 63 && strspn(id, "0123456789abcdef") == 63
-            ? delete_transfer(name, id, false) : 400;
+            ? delete_transfer(name, id) : 400;
         reply_offset(cfd, status, 0);
     } else if (!strcmp(method, "POST") && (!strcmp(uri, "/api/queue/start") || !strcmp(uri, "/api/queue/end"))) {
         char client[8];
@@ -524,7 +544,7 @@ static void handle_http_client(int cfd)
             sysMutexLock(g_lock, 0);
             queue_active = !strcmp(uri, "/api/queue/start");
             if (queue_active) queue_touch = sys_time_get_system_time();
-            if (!queue_active && (g_tx_active > 0 ||
+            if (!queue_active && !g_file_busy && (g_tx_active > 0 ||
                 (parse_header_ci(hdr, "X-Fenix-Result", client, sizeof(client)) && !strcmp(client, "error"))))
                 g_tx_active = -1;
             sysMutexUnlock(g_lock);
@@ -532,10 +552,17 @@ static void handle_http_client(int cfd)
         } else reply_offset(cfd, 400, 0);
     } else if ((!strcmp(method, "PUT") || !strcmp(method, "GET")) && !strncmp(uri, "/api/file?name=", 15)) {
         hdr[hend - 2] = 0;
-        receive_file(cfd, uri + 15, hdr, hdr + hend, hlen - hend, io_buf, !strcmp(method, "GET"));
+        sysMutexLock(g_lock, 0);
+        bool available = !g_file_busy;
+        if (available) g_file_busy = true;
+        sysMutexUnlock(g_lock);
+        if (available) {
+            receive_file(cfd, uri + 15, hdr, hdr + hend, hlen - hend, http_buffer, !strcmp(method, "GET"));
+            release_file_request();
+        } else reply_offset(cfd, 503, 0);
     } else {
         const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        send_all(cfd, nf, strlen(nf));
+        send_reply(cfd, nf, strlen(nf));
     }
 
 }
@@ -547,22 +574,14 @@ static void http_thread(void *arg)
     while (g_running && g_listening) {
         struct sockaddr_in remote;
         socklen_t size = sizeof(remote);
-        int cfd = accept(listener, (struct sockaddr *)&remote, &size);
+        int cfd = netAccept(listener, (struct sockaddr *)&remote, &size);
         if (cfd < 0) { sys_timer_usleep(25000); continue; }
-        struct timeval timeout = {15, 0};
-        int blocking = 0;
-        int configured = !setsockopt(cfd, SOL_SOCKET, SO_NBIO, &blocking, sizeof(blocking)) && !setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) &&
-                         !setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-        sysMutexLock(g_lock, 0);
-        g_client = cfd;
-        bool running = g_running && g_listening;
-        sysMutexUnlock(g_lock);
-        if (configured && running) handle_http_client(cfd);
-        sysMutexLock(g_lock, 0);
-        g_client = -1;
-        close(cfd);
-        sysMutexUnlock(g_lock);
+        int nonblocking = 1;
+        if (g_running && g_listening && !netSetSockOpt(cfd, SOL_SOCKET, SO_NBIO, &nonblocking, sizeof(nonblocking)))
+            handle_http_client(cfd);
+        netClose(cfd);
     }
+    atomic_fetch_add(&g_http_done, 1);
     sysThreadExit(0);
 }
 
@@ -574,70 +593,91 @@ static void udp_thread(void *arg)
     while (g_running && g_listening) {
         struct sockaddr_in cli;
         socklen_t clen = sizeof(cli);
-        ssize_t n = recvfrom(listener, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&cli, &clen);
+        ssize_t n = netRecvFrom(listener, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&cli, &clen);
         if (n <= 0) { sys_timer_usleep(25000); continue; }
         buf[n] = '\0';
         if (strncmp(buf, "PS3DROP?", 8) == 0) {
+            char ip[sizeof(g_ip)];
             char reply[128];
-            int rlen = snprintf(reply, sizeof(reply), "PS3DROP http://%s:%d", g_ip, HTTP_PORT);
-            sendto(listener, reply, (size_t)rlen, 0, (struct sockaddr *)&cli, clen);
+            sysMutexLock(g_lock, 0);
+            memcpy(ip, g_ip, sizeof(ip));
+            sysMutexUnlock(g_lock);
+            if (*ip) {
+                int rlen = snprintf(reply, sizeof(reply), "PS3DROP http://%s:%d", ip, HTTP_PORT);
+                netSendTo(listener, reply, (size_t)rlen, 0, (struct sockaddr *)&cli, clen);
+            }
         }
     }
+    atomic_store(&g_udp_done, 1);
     sysThreadExit(0);
 }
 
-static void refresh_ip(void)
+static bool refresh_ip(void)
 {
-    union net_ctl_info info;
-    memset(&info, 0, sizeof(info));
-    if (netCtlGetInfo(NET_CTL_INFO_IP_ADDRESS, &info) == 0 && info.ip_address[0]) {
-        snprintf(g_ip, sizeof(g_ip), "%s", info.ip_address);
-    } else {
-        snprintf(g_ip, sizeof(g_ip), "0.0.0.0");
+    union net_ctl_info info = {0};
+    s32 network_state = NET_CTL_STATE_Disconnected;
+    char current[sizeof(g_ip)] = "";
+    bool known_state = netCtlGetState(&network_state) == 0;
+    if ((!known_state || network_state == NET_CTL_STATE_IPObtained) &&
+        !netCtlGetInfo(NET_CTL_INFO_IP_ADDRESS, &info)) {
+        size_t length = strnlen(info.ip_address, sizeof(info.ip_address));
+        if (length < sizeof(info.ip_address)) {
+            uint32_t ip = inet_addr(info.ip_address);
+            if (ip && ip != INADDR_NONE) snprintf(current, sizeof(current), "%s", info.ip_address);
+        }
     }
-    snprintf(g_url, sizeof(g_url), "http://%s:%d/", g_ip, HTTP_PORT);
-    g_qr_size = qr_encode(g_url, g_qr_mod);
-}
+    if (!strcmp(current, g_ip)) return false;
 
-static void stop_listening(void);
+    sysMutexLock(g_lock, 0);
+    memcpy(g_ip, current, sizeof(g_ip));
+    sysMutexUnlock(g_lock);
+    g_qr_size = 0;
+    g_url[0] = '\0';
+    if (*current) {
+        snprintf(g_url, sizeof(g_url), "http://%s:%d/", current, HTTP_PORT);
+        g_qr_size = qr_encode(g_url, g_qr_mod);
+    }
+    return true;
+}
 
 static int start_listening(void)
 {
     if (g_listening) return 1;
-    refresh_ip();
 
     ensure_folder("/dev_hdd0/packages");
     ensure_folder("/dev_hdd0/PS3ISO");
     ensure_folder("/dev_hdd0/PS3_DROP");
 
-    int hs = socket(AF_INET, SOCK_STREAM, 0);
+    int hs = netSocket(AF_INET, SOCK_STREAM, 0);
     if (hs < 0) return 0;
     int yes = 1;
-    setsockopt(hs, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    netSetSockOpt(hs, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
+    addr.sin_len = sizeof(addr);
     addr.sin_family = AF_INET;
     addr.sin_port = htons(HTTP_PORT);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
 
-    if (setsockopt(hs, SOL_SOCKET, SO_NBIO, &yes, sizeof(yes)) != 0 ||
-        bind(hs, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(hs, 8) < 0) {
-        close(hs);
+    if (netSetSockOpt(hs, SOL_SOCKET, SO_NBIO, &yes, sizeof(yes)) != 0 ||
+        netBind(hs, (struct sockaddr *)&addr, sizeof(addr)) < 0 || netListen(hs, 8) < 0) {
+        netClose(hs);
         return 0;
     }
 
-    int us = socket(AF_INET, SOCK_DGRAM, 0);
+    int us = netSocket(AF_INET, SOCK_DGRAM, 0);
     if (us >= 0) {
-        setsockopt(us, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        netSetSockOpt(us, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
         struct sockaddr_in uaddr;
         memset(&uaddr, 0, sizeof(uaddr));
+        uaddr.sin_len = sizeof(uaddr);
         uaddr.sin_family = AF_INET;
         uaddr.sin_port = htons(UDP_PORT);
         uaddr.sin_addr.s_addr = htonl(INADDR_ANY);
-        if (setsockopt(us, SOL_SOCKET, SO_NBIO, &yes, sizeof(yes)) != 0 ||
-            bind(us, (struct sockaddr *)&uaddr, sizeof(uaddr)) < 0) {
-            close(us);
+        if (netSetSockOpt(us, SOL_SOCKET, SO_NBIO, &yes, sizeof(yes)) != 0 ||
+            netBind(us, (struct sockaddr *)&uaddr, sizeof(uaddr)) < 0) {
+            netClose(us);
             us = -1;
         }
     }
@@ -646,40 +686,48 @@ static int start_listening(void)
     g_udp_sock = us;
     g_listening = 1;
 
-    if (sysThreadCreate(&g_http_tid, http_thread, NULL, 1000, 65536, THREAD_JOINABLE, "ps3drop_http") == 0) {
-        g_http_tid_valid = 1;
-    } else {
-        stop_listening();
+    atomic_store(&g_http_done, 0);
+    for (; g_http_count < HTTP_WORKERS; ++g_http_count) {
+        if (sysThreadCreate(&g_http_tid[g_http_count], http_thread, NULL, 1000, 65536,
+                            THREAD_JOINABLE, "ps3drop_http") != 0) break;
+    }
+    if (!g_http_count) {
+        g_listening = 0;
+        netClose(g_http_sock);
+        if (g_udp_sock >= 0) netClose(g_udp_sock);
+        g_http_sock = g_udp_sock = -1;
         return 0;
     }
     if (g_udp_sock >= 0) {
         if (sysThreadCreate(&g_udp_tid, udp_thread, NULL, 1000, 32768, THREAD_JOINABLE, "ps3drop_udp") == 0) {
             g_udp_tid_valid = 1;
+        } else {
+            netClose(g_udp_sock);
+            g_udp_sock = -1;
         }
     }
     return 1;
 }
 
-static void stop_listening(void)
+static bool listeners_stopped(void)
 {
-    if (!g_listening) return;
-    g_listening = 0;
+    return atomic_load(&g_http_done) == g_http_count && (!g_udp_tid_valid || atomic_load(&g_udp_done));
+}
 
-    sysMutexLock(g_lock, 0);
-    if (g_client >= 0) shutdown(g_client, SHUT_RDWR);
-    sysMutexUnlock(g_lock);
-    if (g_http_tid_valid) {
+static void join_listeners(void)
+{
+    for (unsigned i = 0; i < g_http_count; ++i) {
         u64 ret = 0;
-        sysThreadJoin(g_http_tid, &ret);
-        g_http_tid_valid = 0;
+        sysThreadJoin(g_http_tid[i], &ret);
     }
+    g_http_count = 0;
     if (g_udp_tid_valid) {
         u64 ret = 0;
         sysThreadJoin(g_udp_tid, &ret);
         g_udp_tid_valid = 0;
     }
-    if (g_http_sock >= 0) close(g_http_sock);
-    if (g_udp_sock >= 0) close(g_udp_sock);
+    if (g_http_sock >= 0) netClose(g_http_sock);
+    if (g_udp_sock >= 0) netClose(g_udp_sock);
     g_http_sock = g_udp_sock = -1;
 }
 
@@ -735,7 +783,7 @@ static void handle_keys(unsigned pressed)
     if (menu == 5) {
         if (pressed & 1) menu = 0;
         else if (pressed & 8) {
-            delete_result = delete_transfer(delete_name, delete_id, true);
+            delete_result = delete_transfer(delete_name, delete_id);
             menu = delete_result == 200 ? 0 : 6;
         }
         return;
@@ -744,9 +792,13 @@ static void handle_keys(unsigned pressed)
         if (pressed & (1 | 8)) menu = 0;
         return;
     }
+    if (menu == 7) {
+        if (!console_handoff && (pressed & (1 | 8))) menu = 0;
+        return;
+    }
     if (!menu && (pressed & 128)) {
         sysMutexLock(g_lock, 0);
-        if (!queue_active && g_tx_active <= 0 && selected_file && selected_file->result != FILE_EXISTS) {
+        if (!queue_active && !g_file_busy && g_tx_active <= 0 && selected_file && selected_file->result != FILE_EXISTS) {
             snprintf(delete_name, sizeof(delete_name), "%s", selected_file->name);
             snprintf(delete_id, sizeof(delete_id), "%s", selected_file->id);
             menu = 5;
@@ -764,16 +816,21 @@ static void handle_keys(unsigned pressed)
         bool pkg = false;
         bool active = webman_state() == WM_ACTIVE;
         sysMutexLock(g_lock, 0);
-        bool actionable = !queue_active && g_tx_active <= 0 && selected_file &&
+        bool actionable = !queue_active && !g_file_busy && g_tx_active <= 0 && selected_file &&
             selected_file->result == FILE_SAVED && selected_group != FILE_OTHER;
         if (active && actionable) {
             pkg = selected_group == FILE_PKG;
             snprintf(path, sizeof(path), "%s/%s", file_folders[selected_group], selected_file->name);
+            g_file_busy = true;
         }
         sysMutexUnlock(g_lock);
         if (actionable && !active) { webman_back = 0; menu = 3; return; }
         sysFSStat info;
-        if (*path && !sysFsStat(path, &info) && webman_action(path, pkg)) g_running = 0;
+        if (*path) {
+            console_handoff = !sysFsStat(path, &info) && webman_action_start(path, pkg);
+            if (!console_handoff) release_file_request();
+            menu = 7;
+        }
         return;
     }
     if (pressed & 1) { if (menu) menu = 0; else g_running = 0; }
@@ -845,6 +902,15 @@ static void draw_panels(bool can_delete)
     if (!menu) return;
     gfx_rect(0, 0, SCR_W, 450, RGBA8(10, 9, 13, 205));
     gfx_rrect(155, 123, 538, 277, 14, RGBA8(32, 30, 40, 255));
+    if (menu == 7) {
+        gfx_text(183, 150, TR("webMAN MOD", "webMAN MOD"), 24, 1, white, ALIGN_LEFT);
+        gfx_text_fit(183, 203, 480, console_handoff ?
+            TR("webMAN MOD onayi bekleniyor.", "Waiting for webMAN MOD to accept the request.") :
+            TR("webMAN MOD islemi kabul etmedi.", "webMAN MOD did not accept the request."),
+            17, 0, white, ALIGN_LEFT);
+        if (!console_handoff) draw_control(542, 352, BTN_CIRCLE, TR("Kapat", "Close"), mute);
+        return;
+    }
     if (menu == 5 || menu == 6) {
         gfx_text(183, 150, menu == 5 ? TR("Dosya silinsin mi?","Delete this file?") :
             TR("Dosya silinemedi","Could not delete the file"), 24, 1, white, ALIGN_LEFT);
@@ -1016,7 +1082,7 @@ static void draw_ui(void)
     queued = queue_active;
     focus_time = selected_since;
     for (unsigned g = 0; g < FILE_GROUPS; ++g) counts[g] = received_files[g].count;
-    can_delete = !queued && active <= 0 && selected_file && selected_file->result != FILE_EXISTS;
+    can_delete = !queued && !g_file_busy && active <= 0 && selected_file && selected_file->result != FILE_EXISTS;
     shown = snapshot_file_list(rows, &first, &total_rows);
     sysMutexUnlock(g_lock);
 
@@ -1025,7 +1091,9 @@ static void draw_ui(void)
     if (!g_fenix_logo) gfx_text(28, 22, "Fenix Send to PS", 19, 1, text, ALIGN_LEFT);
     gfx_text(424, 31, TR("Ağdan Dosya Aktarımı","Transfer Files Over the Network"), 16, 1, text, ALIGN_CENTER);
 
-    if (active > 0 && total != 0) {
+    if (!g_listening || !g_qr_size) {
+        snprintf(status, sizeof(status), "%s", TR("Ag bekleniyor","Waiting for network"));
+    } else if (active > 0 && total != 0) {
         unsigned progress = done >= total ? 99 : (unsigned)(100.0 * (double)done / (double)total);
         snprintf(status, sizeof(status), TR("Dosya alınıyor %%%u","Receiving file %u%%"), progress);
     } else {
@@ -1040,7 +1108,7 @@ static void draw_ui(void)
     gfx_rrect(28, 85, 307, 352, 12, panel);
     gfx_rrect(351, 85, 469, 352, 12, panel);
     gfx_text(181, 104, TR("Telefonla okutun","Scan with your phone"), 17, 1, text, ALIGN_CENTER);
-    if (g_qr_size > 0) {
+    if (g_qr_size > 0 && g_listening) {
         int cell = 212 / (g_qr_size + 8);
         int side = (g_qr_size + 8) * cell;
         int x = 181 - side / 2;
@@ -1056,6 +1124,9 @@ static void draw_ui(void)
         gfx_text(181, 343, TR("– veya –","– or –"), 11, 0, muted, ALIGN_CENTER);
         gfx_text_fit(181, 364, 278, TR("Bilgisayarınızda bu adresi açıp dosya seçin.","Open this address on your computer to send files."), 12, 0, muted, ALIGN_CENTER);
         gfx_text_fit(181, 391, 280, g_url, 15, 1, accent, ALIGN_CENTER);
+    } else if (g_listener_failed) {
+        gfx_text_fit(181, 233, 275, TR("Baglanti noktasi acilamadi. Tekrar deneniyor.",
+            "Could not open the port. Retrying."), 13, 0, muted, ALIGN_CENTER);
     } else {
         gfx_text(181, 233, TR("Ağ bağlantısını kontrol edin.","Check the network connection."), 13, 0, muted, ALIGN_CENTER);
     }
@@ -1195,30 +1266,44 @@ int main(int argc, char *argv[])
     webman_start();
     update_start();
     uint64_t check_started = sys_time_get_system_time();
-    bool listener_started = false, install_tried = false;
+    bool install_tried = false;
     sysFSStat offer;
     webman_prompted = sysFsStat(WEBMAN_PREF, &offer) == 0;
 
     padInfo padinfo;
     padData paddata;
     unsigned previous = 0;
-    int visible[12] = {-1};
+    int visible[13] = {-1};
     uint64_t last_frame = 0;
+    uint64_t next_network_check = 0;
 
     while (g_running) {
         sysUtilCheckCallback();
         if (!g_running) break;
-        if (sys_time_get_system_time() - check_started > 7000000) update_allow_offline();
+        uint64_t now = sys_time_get_system_time();
+        if (now - check_started > 7000000) update_allow_offline();
         int update = update_state();
-        if (update == UPDATE_NONE && !listener_started) {
-            listener_started = true;
-            start_listening();
+        bool network_changed = false;
+        if (update == UPDATE_NONE && now >= next_network_check) {
+            next_network_check = now + 2000000;
+            network_changed = refresh_ip();
+            bool failed = g_qr_size > 0 && !g_listening && !start_listening();
+            network_changed |= failed != g_listener_failed;
+            g_listener_failed = failed;
         }
         if (update == UPDATE_READY && webman_state() == WM_ACTIVE && !install_tried) {
             install_tried = true;
             update_install();
         }
-        if (update_state() == UPDATE_HANDOFF) { g_running = 0; break; }
+        if (update_state() == UPDATE_HANDOFF && update_handoff_accepted()) { g_running = 0; break; }
+        if (console_handoff) {
+            int action = webman_action_state();
+            if (action == WM_ACTION_ACCEPTED) { g_running = 0; break; }
+            if (action == WM_ACTION_FAILED) {
+                console_handoff = false;
+                release_file_request();
+            }
+        }
         if (update == UPDATE_NONE && !webman_prompted && webman_state() != WM_CHECKING && menu == 0) {
             webman_prompted = 1;
             if (webman_state() == WM_ABSENT) { webman_back = 0; menu = 3; }
@@ -1238,11 +1323,13 @@ int main(int argc, char *argv[])
                 break;
             }
         }
+        if (!g_running) break;
 
-        int state[12] = {menu, 0, turkish, webman_state(), 0, 0, 0, update_state(), (int)update_percent()};
+        int state[13] = {menu, 0, turkish, webman_state(), 0, 0, 0, update_state(), (int)update_percent()};
         if (menu == 3 && state[3] == WM_DOWNLOADING) state[11] = (int)webman_download_percent();
+        state[12] = console_handoff;
         sysMutexLock(g_lock, 0);
-        if (queue_active && sys_time_get_system_time() - queue_touch > 45000000) {
+        if (!g_file_busy && (queue_active || g_tx_active > 0) && sys_time_get_system_time() - queue_touch > 45000000) {
             queue_active = 0; g_tx_active = -1;
         }
         state[1] = g_rx_count;
@@ -1252,9 +1339,9 @@ int main(int argc, char *argv[])
         state[5] = g_tx_active > 0 && g_tx_total ?
             (int)(100.0 * (double)g_tx_done / (double)g_tx_total) : !!g_rx_count;
         sysMutexUnlock(g_lock);
-        uint64_t now = sys_time_get_system_time();
+        now = sys_time_get_system_time();
         if (state[7] == UPDATE_CHECKING) state[10] = (int)(now / 100000 % 12);
-        if (memcmp(state, visible, sizeof(state)) || now - last_frame >= (scrolling_name ? 33333 : 1000000)) {
+        if (network_changed || memcmp(state, visible, sizeof(state)) || now - last_frame >= (scrolling_name ? 33333 : 1000000)) {
             gfx_begin_frame();
             draw_ui();
             gfx_end_frame();
@@ -1264,7 +1351,17 @@ int main(int argc, char *argv[])
         sys_timer_usleep(16000);
     }
 
-    stop_listening();
+    g_stopping = 1;
+    g_listening = 0;
+    update_cancel();
+    webman_cancel();
+    uint64_t exit_deadline = fenix_net_deadline(650);
+    while (!listeners_stopped() || !update_stopped() || !webman_stopped()) {
+        /* The system resolver can outlive our sockets. Let process teardown reclaim it. */
+        if (sys_time_get_system_time() >= exit_deadline) return 0;
+        sys_timer_usleep(5000);
+    }
+    join_listeners();
     update_stop();
     webman_stop();
     for (int group = 0; group < FILE_GROUPS; ++group) {

@@ -2,6 +2,7 @@
 #include "ps3_github_https.h"
 #include "sha256.h"
 #include "text.h"
+#include "net_io.h"
 #include <arpa/inet.h>
 #include <net/net.h>
 #include <poll.h>
@@ -9,7 +10,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/sys_time.h>
 #include <sys/thread.h>
+#include <sys/timer.h>
 #include <lv2/sysfs.h>
 
 #define INSTALLER "/dev_hdd0/packages/webMAN_MOD_1.47.50_Installer.pkg"
@@ -20,9 +23,16 @@ static const unsigned char digest[] = {
 };
 static const size_t installer_size = 14496768;
 static atomic_int state, stopping;
+static atomic_int worker_done = 1;
 static atomic_uint installer_written;
 static sys_ppu_thread_t thread;
 static bool joinable;
+static struct {
+    atomic_int state;
+    sys_ppu_thread_t thread;
+    bool joinable, package;
+    char path[300];
+} action;
 
 static bool installer_is_ready(void)
 {
@@ -44,41 +54,54 @@ static bool installer_is_ready(void)
     return read_ok && size == installer_size && !memcmp(actual, digest, sizeof(digest));
 }
 
-static bool request(const char *path, bool probe)
+static bool receive_probe(int fd, const char *path, uint64_t deadline)
 {
+    char reply[4096];
+    size_t used = 0;
+    while (used + 1 < sizeof(reply)) {
+        ssize_t got = fenix_net_recv(fd, reply + used, sizeof(reply) - used - 1, deadline, &stopping);
+        if (got <= 0) break;
+        used += (size_t)got;
+    }
+    reply[used] = 0;
+    return used >= 12 && !memcmp(reply, "HTTP/1.", 7) && !memcmp(reply + 9, "200", 3) &&
+           strstr(reply, "webMAN") && (strcmp(path, "/wait.ps3?0") || !strstr(reply, "[Lite]"));
+}
+
+static bool receive_handoff(const char *receipt, uint64_t deadline)
+{
+    sysFSStat info;
+    while (!atomic_load(&stopping) && sys_time_get_system_time() < deadline) {
+        if (sysFsStat(receipt, &info) == 0) {
+            sysFsRmdir(receipt);
+            return true;
+        }
+        sys_timer_usleep(50000);
+    }
+    return false;
+}
+
+static bool request(const char *path, const char *receipt)
+{
+    if (atomic_load(&stopping)) return false;
+    uint64_t deadline = fenix_net_deadline(receipt ? 2200 : 1250);
     int fd = netSocket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return false;
     struct sockaddr_in host = { .sin_len = sizeof(host), .sin_family = AF_INET,
         .sin_port = htons(80), .sin_addr.s_addr = htonl(0x7f000001) };
     int nonblock = 1, error = 0;
     socklen_t size = sizeof(error);
-    struct pollfd poll = {.fd = fd, .events = POLLOUT};
     bool ok = netSetSockOpt(fd, SOL_SOCKET, SO_NBIO, &nonblock, sizeof(nonblock)) == 0;
     if (ok && netConnect(fd, (const struct sockaddr *)&host, sizeof(host)) != 0) {
-        ok = netPoll(&poll, 1, 1000) == 1 &&
+        int events = fenix_net_retryable(net_errno) ? fenix_net_wait(fd, POLLOUT, deadline, &stopping) : -1;
+        ok = events >= 0 && (events & (POLLOUT | POLLERR | POLLHUP | POLLNVAL)) == POLLOUT &&
              !netGetSockOpt(fd, SOL_SOCKET, SO_ERROR, &error, &size) && !error;
     }
-    char line[960];
+    char line[1072];
     int length = snprintf(line, sizeof(line), "GET %s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n", path);
     ok = ok && length > 0 && (size_t)length < sizeof(line) &&
-         netSend(fd, line, length, 0) == length;
-    if (ok && probe) {
-        char reply[4096];
-        size_t used = 0;
-        poll.events = POLLIN;
-        ok = false;
-        for (int n = 0; n < 5 && used + 1 < sizeof(reply); ++n) {
-            if (netPoll(&poll, 1, 250) != 1) break;
-            int got = netRecv(fd, reply + used, sizeof(reply) - used - 1, 0);
-            if (got <= 0) break;
-            used += got;
-            reply[used] = 0;
-            if (strstr(reply, "webMAN") && used >= 12 && !memcmp(reply + 9, "200", 3)) {
-                ok = strcmp(path, "/wait.ps3?0") != 0 || strstr(reply, "[Lite]") == NULL;
-                break;
-            }
-        }
-    }
+         fenix_net_send_all(fd, line, (size_t)length, deadline, &stopping);
+    if (ok) ok = receipt ? receive_handoff(receipt, deadline) : receive_probe(fd, path, deadline);
     netClose(fd);
     return ok;
 }
@@ -86,7 +109,8 @@ static bool request(const char *path, bool probe)
 static void worker(void *arg)
 {
     if (!arg) {
-        atomic_store(&state, request("/wait.ps3?0", true) ? WM_ACTIVE : request("/cpursx.ps3", true) ? WM_LIMITED : WM_ABSENT);
+        atomic_store(&state, request("/wait.ps3?0", NULL) ? WM_ACTIVE : request("/cpursx.ps3", NULL) ? WM_LIMITED : WM_ABSENT);
+        atomic_store(&worker_done, 1);
         sysThreadExit(0);
         return;
     }
@@ -95,7 +119,7 @@ static void worker(void *arg)
     bool ok = installer_is_ready();
     for (unsigned i = 0; i < 10 && !ok && !atomic_load(&stopping); ++i) {
         FenixGitHubResponse response = {0};
-        int error = fenix_github_get(fenix_text(address), NULL, NULL, &response);
+        int error = fenix_github_get(fenix_text(address), NULL, NULL, &stopping, &response);
         if (!error && response.status >= 300 && response.status < 400) {
             char location[FENIX_URL_CAPACITY];
             uint8_t target[FENIX_URL_CAPACITY] = {0};
@@ -134,6 +158,7 @@ static void worker(void *arg)
         break;
     }
     atomic_store(&state, ok ? WM_READY : WM_FAILED);
+    atomic_store(&worker_done, 1);
     sysThreadExit(0);
 }
 
@@ -148,8 +173,12 @@ static void finish(void)
 
 void webman_start(void)
 {
+    atomic_store(&worker_done, 0);
     joinable = !sysThreadCreate(&thread, worker, NULL, 1500, 0x18000, THREAD_JOINABLE, "fenix_wm_check");
-    if (!joinable) atomic_store(&state, WM_ABSENT);
+    if (!joinable) {
+        atomic_store(&state, WM_ABSENT);
+        atomic_store(&worker_done, 1);
+    }
 }
 
 void webman_download(void)
@@ -159,8 +188,12 @@ void webman_download(void)
     finish();
     atomic_store_explicit(&installer_written, 0, memory_order_relaxed);
     atomic_store(&state, WM_DOWNLOADING);
+    atomic_store(&worker_done, 0);
     joinable = !sysThreadCreate(&thread, worker, (void *)1, 1500, 0x18000, THREAD_JOINABLE, "fenix_wm_download");
-    if (!joinable) atomic_store(&state, WM_FAILED);
+    if (!joinable) {
+        atomic_store(&state, WM_FAILED);
+        atomic_store(&worker_done, 1);
+    }
 }
 
 int webman_state(void) { return atomic_load(&state); }
@@ -173,14 +206,20 @@ unsigned webman_download_percent(void)
     if (written >= installer_size) return 99;
     return (unsigned)((uint64_t)written * 100 / installer_size);
 }
-void webman_stop(void) { atomic_store(&stopping, 1); finish(); }
-
 bool webman_action(const char *path, bool package)
 {
     if (webman_state() != WM_ACTIVE) return false;
     static const char hex[] = "0123456789ABCDEF";
-    char target[880];
-    size_t n = (size_t)snprintf(target, sizeof(target), "/wait.ps3?xmb;/%s", package ? "install_ps3" : "mount.ps3");
+    char receipt[88], target[1000];
+    snprintf(receipt, sizeof(receipt), "/dev_hdd0/game/PSDROP001/USRDIR/.wm-receipt-%llx",
+             (unsigned long long)sys_time_get_system_time());
+    sysFSStat info;
+    if (sysFsStat(receipt, &info) == 0) return false;
+    /* webMAN waits for XMB before it can install a PKG. Acknowledge receipt before leaving. */
+    int prefix = snprintf(target, sizeof(target), "/mkdir.ps3%s;/wait.ps3?xmb;/%s",
+                          receipt, package ? "install_ps3" : "mount.ps3");
+    if (prefix < 0 || (size_t)prefix >= sizeof(target)) return false;
+    size_t n = (size_t)prefix;
     for (const unsigned char *p = (const unsigned char *)path; *p; ++p) {
         unsigned char c = *p;
         if (n + 4 >= sizeof(target)) return false;
@@ -189,5 +228,39 @@ bool webman_action(const char *path, bool package)
         else { target[n++] = '%'; target[n++] = hex[c >> 4]; target[n++] = hex[c & 15]; }
     }
     target[n] = 0;
-    return request(target, false);
+    return request(target, receipt);
 }
+
+static void finish_action(void)
+{
+    if (!action.joinable) return;
+    u64 result;
+    sysThreadJoin(action.thread, &result);
+    action.joinable = false;
+}
+
+static void action_worker(void *arg)
+{
+    (void)arg;
+    bool accepted = webman_action(action.path, action.package);
+    atomic_store(&action.state, accepted ? WM_ACTION_ACCEPTED : WM_ACTION_FAILED);
+    sysThreadExit(0);
+}
+
+bool webman_action_start(const char *path, bool package)
+{
+    if (webman_state() != WM_ACTIVE || webman_action_state() == WM_ACTION_WAITING) return false;
+    finish_action();
+    int length = snprintf(action.path, sizeof(action.path), "%s", path);
+    if (length < 1 || (size_t)length >= sizeof(action.path)) return false;
+    action.package = package;
+    atomic_store(&action.state, WM_ACTION_WAITING);
+    action.joinable = !sysThreadCreate(&action.thread, action_worker, NULL, 1500, 0x10000, THREAD_JOINABLE, "fenix_wm_action");
+    if (!action.joinable) atomic_store(&action.state, WM_ACTION_FAILED);
+    return action.joinable;
+}
+
+int webman_action_state(void) { return atomic_load(&action.state); }
+void webman_cancel(void) { atomic_store(&stopping, 1); }
+bool webman_stopped(void) { return atomic_load(&worker_done) && webman_action_state() != WM_ACTION_WAITING; }
+void webman_stop(void) { finish(); finish_action(); }

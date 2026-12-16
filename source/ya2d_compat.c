@@ -1,8 +1,13 @@
 #include <ya2d/ya2d_main.h>
 #include <stdint.h>
 
-_Static_assert(YA2D_RSX_STATIC_MEMORY_SIZE + YA2D_RSX_DYNAMIC_MEMORY_SIZE == YA2D_RSX_TEXTURE_MEMORY,
-               "ya2d texture partitions must fit the allocation");
+enum {
+    FENIX_DYNAMIC_TEXTURE_BYTES = 4 * 1024 * 1024,
+    FENIX_TEXTURE_BYTES = YA2D_RSX_STATIC_MEMORY_SIZE + FENIX_DYNAMIC_TEXTURE_BYTES
+};
+
+_Static_assert(FENIX_TEXTURE_BYTES <= YA2D_RSX_TEXTURE_MEMORY,
+               "Fenix texture partitions must fit the SDK texture pool");
 
 /* Variables */
     //ya2d
@@ -24,12 +29,12 @@ _Static_assert(YA2D_RSX_STATIC_MEMORY_SIZE + YA2D_RSX_DYNAMIC_MEMORY_SIZE == YA2
 				(float) (Video_Resolution.width / 848.0f),  (float) (Video_Resolution.height / 512.0f),   // 2D scale
 				(float) (Video_Resolution.width / 1920.0f), (float) (Video_Resolution.height / 1080.0f)); // 3D scale
 			
-			ya2d_textureMem = tiny3d_AllocTexture(YA2D_RSX_TEXTURE_MEMORY);
-			if (!ya2d_textureMem) { tiny3d_Exit(); ioPadEnd(); return 0; } 
+			ya2d_textureMem = tiny3d_AllocTexture(FENIX_TEXTURE_BYTES);
+			if (!ya2d_textureMem) { tiny3d_Exit(); ioPadEnd(); return 0; }
 			ya2d_texturePointer = ya2d_textureMem;
 			
 			//Init dynamic memory
-				init_valloc((u64)(uintptr_t)((u8 *)ya2d_textureMem + YA2D_RSX_STATIC_MEMORY_SIZE), (u64)YA2D_RSX_DYNAMIC_MEMORY_SIZE);
+				init_valloc((u64)(uintptr_t)((u8 *)ya2d_textureMem + YA2D_RSX_STATIC_MEMORY_SIZE), FENIX_DYNAMIC_TEXTURE_BYTES);
 			
 			//Load default font
 				ResetFont();

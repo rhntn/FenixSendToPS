@@ -31,6 +31,6 @@ export cc bear
 "$sdk/bin/sprxlinker" build/fenix.elf
 cid=UP0001-PSDROP001_00-0000000000000000
 "$tools/make_self_npdrm" build/fenix.elf build/package/USRDIR/EBOOT.BIN "$cid"
-pkg="$PWD/build/Fenix-Send-to-PS-PS3-01.09.pkg"
+pkg="$PWD/build/Fenix-Send-to-PS-PS3-01.10.pkg"
 "$tools/pkg" "--contentid=$cid" build/package "$pkg"
 "$tools/package_finalize" "$pkg"

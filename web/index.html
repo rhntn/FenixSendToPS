@@ -188,11 +188,13 @@ async function waitWhilePaused() {
   while (paused) await new Promise(resolve => { wake = resolve; });
   await notifyQueue('start');
 }
+class TransferBusy extends Error {}
 async function transferRequest(target, options) {
   const controller = new AbortController();
   requestController = controller;
   try {
     const response = await fetch(target, {...options, signal:controller.signal});
+    if (response.status === 503) throw new TransferBusy();
     return {status:response.status, ok:response.ok, offset:(await response.json()).offset};
   } finally {
     requestController = null;
@@ -261,20 +263,42 @@ drop.ondragover = () => { if (!busy) drop.classList.add('active'); };
 drop.ondragleave = () => drop.classList.remove('active');
 drop.ondrop = event => { drop.classList.remove('active'); select(event.dataTransfer.files); };
 
-async function uploadId(file, filename, fresh) {
+const validId = id => /^[a-f0-9]{63}$/.test(id || '');
+
+async function uploadId(file, filename, replace) {
   let hash = 2166136261;
   for (const start of [0, Math.max(0, (Math.floor(file.size / 2))), Math.max(0, file.size - 65536)]) {
     const data = new Uint8Array(await file.slice(start, start + 65536).arrayBuffer());
     for (const byte of data) hash = Math.imul(hash ^ byte, 16777619);
   }
-  const key = JSON.stringify(['fenix-upload', filename, file.size, file.lastModified, hash]);
-  let id;
-  try { if (!fresh) id = localStorage.getItem(key); } catch {}
-  if (!/^[a-f0-9]{63}$/.test(id || '')) {
-    id = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2,'0')).join('').slice(0,63);
-    try { localStorage.setItem(key, id); } catch {}
+  const originalKey = JSON.stringify(['fenix-upload', filename, file.size, file.lastModified, hash]);
+  const key = replace ? 'fenix-overwrite:' + originalKey : originalKey;
+  let id, previous;
+  try {
+    id = localStorage.getItem(key);
+    if (replace && !validId(id)) previous = localStorage.getItem(originalKey);
+  } catch {}
+  if (!validId(id) && validId(previous)) {
+    // Older versions stored the resume ID for an overwrite under the regular key.
+    const probe = await transferRequest(fileTarget(filename), {cache:'no-store', headers:{
+      'X-Fenix-Id':previous, 'X-Fenix-Size':file.size, 'X-Fenix-Replace':'1',
+      'X-Fenix-Probe':'1', 'X-Fenix-Check-Existing':'1'
+    }});
+    if (!probe.ok) throw Error(t('Aktarım konumu alınamadı.','Could not read the transfer position.'));
+    if (validOffset(probe.offset, file) > 0) id = previous;
   }
-  return id;
+  if (!validId(id)) {
+    id = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2,'0')).join('').slice(0,63);
+  }
+  try { localStorage.setItem(key, id); } catch {}
+  return {id, key};
+}
+
+function clearOverwrite(item) {
+  if (!item.replace || !item.uploadKey) return;
+  try {
+    if (localStorage.getItem(item.uploadKey) === item.id) localStorage.removeItem(item.uploadKey);
+  } catch {}
 }
 function fileTarget(name) {
   return '/api/file?name=' + encodeURIComponent(name);
@@ -356,16 +380,20 @@ function copyName(file, number) {
 }
 async function upload(item) {
   let retries = 0;
+  let busySince = null;
   const file = item.file;
   for (;;) {
     await waitWhilePaused();
-    if (!item.id) item.id = await uploadId(file, item.name, item.replace);
-    if (paused) continue;
     const target = fileTarget(item.name);
-    const headers = {'X-Fenix-Id':item.id,'X-Fenix-Size':file.size,'X-Fenix-Probe':'1'};
-    if (item.replace) headers['X-Fenix-Replace'] = '1';
-    let offset;
     try {
+      if (!item.id) {
+        const identity = await uploadId(file, item.name, item.replace);
+        item.id = identity.id;
+        item.uploadKey = identity.key;
+      }
+      if (paused) continue;
+      const headers = {'X-Fenix-Id':item.id,'X-Fenix-Size':file.size,'X-Fenix-Probe':'1'};
+      if (item.replace) headers['X-Fenix-Replace'] = '1';
       let result = await transferRequest(target, {cache:'no-store', headers:!item.started && !item.replace ? {...headers,'X-Fenix-Check-Existing':'1'} : headers});
       if (result.status === 422) {
         if (!item.copyNumber) {
@@ -385,7 +413,7 @@ async function upload(item) {
         continue;
       }
       if (!result.ok) throw Error(t('Aktarım konumu alınamadı.','Could not read the transfer position.'));
-      offset = validOffset(result.offset, file);
+      let offset = validOffset(result.offset, file);
       item.started = true;
       for (;;) {
         if (paused) break;
@@ -395,15 +423,27 @@ async function upload(item) {
         if (result.status === 422) break;
         if (!result.ok && result.status !== 409)
           throw Error(t('Dosya kaydedilemedi.','Could not save the file.'));
+        busySince = null;
         const next = validOffset(result.offset, file);
         if (result.ok || next !== offset) retries = 0;
         else if (++retries > 3) throw Error(t('Aktarım durdu.','Transfer paused.'));
         offset = next;
         progress.value = file.size ? Math.floor(offset * 100 / file.size) : 100;
         status.textContent = item.name + ' · ' + progress.value + '%';
-        if (result.ok && offset === file.size) return true;
+        if (result.ok && offset === file.size) {
+          clearOverwrite(item);
+          return true;
+        }
       }
     } catch (error) {
+      if (error instanceof TransferBusy) {
+        if (busySince === null) busySince = Date.now();
+        if (Date.now() - busySince >= 60000)
+          throw Error(t('PS3 meşgul. Yeniden deneyin.', 'The PS3 is busy. Try again.'));
+        status.textContent = t('PS3 meşgul, bekleniyor…', 'Waiting for the PS3…');
+        await new Promise(resolve => setTimeout(resolve, 750));
+        continue;
+      }
       if (error.name === 'AbortError') continue;
       if (!(error instanceof TypeError) || ++retries > 3) {
         if (error instanceof TypeError) throw Error(t('Bağlantı kesildi.','Connection lost.'));
@@ -435,7 +475,12 @@ function markRow(row, filename, error) {
 async function dispatch(item) {
   try {
     const response = await fetch('/api/webman/action', {method:'POST', headers:{'X-Fenix-Id':item.id}});
-    if (!response.ok) throw Error();
+    if (!response.ok) {
+      status.textContent = response.status === 409
+        ? t('PS3 meşgul. Aktarım bitince yeniden deneyin.', 'The PS3 is busy. Try again after the transfer.')
+        : t('webMAN MOD isteği kabul etmedi.', 'webMAN MOD did not accept the request.');
+      return false;
+    }
     status.textContent = t('İstek XMB’ye gönderildi.', 'Request sent to XMB.');
     return true;
   } catch {
@@ -490,6 +535,7 @@ function showDelete(item, buttons) {
       const response = await fetch('/api/file/delete?name=' + encodeURIComponent(item.name),
         {method:'POST', headers:{'X-Fenix-Id':item.id}});
       if (!response.ok) throw Error();
+      clearOverwrite(item);
       item.row.remove();
       if (savedRows.get(item.name) === item.row) savedRows.delete(item.name);
       status.textContent = t('Dosya silindi.','File deleted.');
