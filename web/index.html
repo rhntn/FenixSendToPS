@@ -90,6 +90,9 @@ header h1{padding-inline:60px}
 .file-dialog .file-buttons{justify-content:flex-end;margin-top:18px}
 .file-dialog button{padding:8px 12px}
 .file-dialog .cancel{background:#813d45;color:#fff}
+.file-dialog.install-info p{white-space:pre-line}
+.file-dialog.install-info h2{color:#ffac78}
+@media(max-width:480px){#queue .file-result .file-buttons{grid-column:2 / -1;grid-row:3;margin-top:8px}}
 </style>
 </head>
 <body><main>
@@ -97,11 +100,11 @@ header h1{padding-inline:60px}
 <section>
 <div id="drop"><input id="files" type="file" multiple hidden><button id="choose" type="button">Dosya seç</button><p>Dosyaları buraya da bırakabilirsiniz.</p></div>
 <button id="send" type="button" disabled>PS3’e gönder</button><button id="pause" type="button" hidden></button>
-<ul id="queue" aria-label="Seçilen dosyalar"></ul>
 <div id="auto-operation" class="webman-option" hidden>
 <label><input id="auto-enable" type="checkbox"><span id="auto-label"></span></label>
 <select id="auto-target" hidden></select>
 </div>
+<ul id="queue" aria-label="Seçilen dosyalar"></ul>
 <progress id="progress" max="100" value="0" aria-label="Aktarım yüzdesi" hidden></progress>
 <p id="status" role="status"></p>
 </section><p class="note" id="transfer-note"></p>
@@ -136,10 +139,9 @@ function paintLanguage() {
       'ISO: Saved to PS3ISO. To open it, use webMAN MOD or a game manager with ISO support.');
   byId('transfer-note').textContent = t('Dosyalar sırayla gönderilir. Kesintiden sonra Yeniden dene’yi kullanın. Sayfayı kapattıysanız aynı dosyayı tekrar seçin.',
       'Files are sent in order. Use Retry after an interruption. If you closed the page, select the same file again.');
-  byId('webman-help').textContent = t('Kurulum paketini PS3 uygulamasında Nasıl kullanılır? → Otomatik kurulum bölümünden indirebilirsiniz.',
-      'Download the installer in the PS3 app under How to use → Automatic installation.');
+  byId('webman-help').textContent = webmanGuide();
   autoTarget.setAttribute('aria-label', t('İşlem yapılacak dosya', 'File to act on'));
-  refreshAutomatic();
+  refreshAutomatic(true);
   for (const button of queue.querySelectorAll('button[data-action]')) {
     if (button.dataset.action === 'retry') button.textContent = t('Yeniden dene','Retry');
     else nameTrash(button);
@@ -154,11 +156,12 @@ language.onclick = () => {
   try { localStorage.setItem('fenix-web-language', tr ? 'tr' : 'en'); } catch {}
   paintLanguage();
 };
-let selected = [], pendingRows = [], busy = false, webman = false;
+let selected = [], pendingRows = [], busy = false;
 let paused = false, wake, requestController;
 const savedRows = new Map();
 const setBusy = value => {
   busy = choose.disabled = language.disabled = value;
+  autoEnable.disabled = autoTarget.disabled = value;
   send.disabled = value || !selected.length;
 };
 function paintPause() {
@@ -206,34 +209,71 @@ const actionLabel = (file, automatic) => isPkg(file)
   ? automatic ? t('Aktarım bitince otomatik kur', 'Install automatically after transfer') : t('PS3’e kur', 'Install on PS3')
   : automatic ? t('Aktarım bitince otomatik tak', 'Mount automatically after transfer') : t('Diske tak', 'Mount disc');
 autoTarget.setAttribute('aria-label', t('İşlem yapılacak dosya', 'File to act on'));
-function refreshAutomatic() {
+function refreshAutomatic(keepSelection = false) {
   const eligible = selected.map((file, index) => ({file, index})).filter(({file}) => isPkg(file) || isIso(file));
-  autoPanel.hidden = !webman || !eligible.length;
-  autoEnable.checked = false;
-  autoTarget.hidden = true;
+  const previousTarget = autoTarget.value;
+  autoPanel.hidden = !eligible.length;
+  autoEnable.checked = keepSelection && autoEnable.checked && eligible.length > 0;
+  autoTarget.hidden = !autoEnable.checked || eligible.length < 2;
   autoTarget.replaceChildren(...eligible.map(({file,index}) => {
     const option = document.createElement('option');
     option.value = index;
     option.textContent = actionLabel(file, false) + ' · ' + file.name;
     return option;
   }));
+  if (autoEnable.checked) autoTarget.value = previousTarget;
   autoLabel.textContent = eligible.length === 1 ? actionLabel(eligible[0].file, true)
     : t('Aktarım bitince seçilen dosyayı kur veya tak', 'Install or mount the selected file after transfer');
 }
-autoEnable.onchange = () => { autoTarget.hidden = !autoEnable.checked || autoTarget.options.length < 2; };
-
-async function checkWebman() {
+autoEnable.onchange = async () => {
+  autoTarget.hidden = true;
+  if (!autoEnable.checked) return;
+  autoEnable.checked = false;
+  setBusy(true);
   try {
-    const response = await fetch('/api/webman', {cache:'no-store'});
-    if (!response.ok) return;
-    const previous = webman;
-    webman = (await response.json()).offset === 1;
-    webmanNote.hidden = webman;
-    if (!busy && webman !== previous) refreshAutomatic();
-  } catch {}
+    autoEnable.checked = await requireWebman();
+    autoTarget.hidden = !autoEnable.checked || autoTarget.options.length < 2;
+  } finally {
+    setBusy(false);
+    autoEnable.focus();
+  }
+};
+
+function webmanGuide() {
+  return t('PS3’te Fenix Send to PS’i açın. Nasıl kullanılır? → Otomatik kurulum bölümündeki adımları izleyin.',
+           'Open Fenix Send to PS on your PS3. Go to How to use → Automatic installation and follow the steps.');
+}
+async function checkWebman() {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3000);
+  try {
+    const response = await fetch('/api/webman', {cache:'no-store', signal:controller.signal});
+    if (!response.ok) return null;
+    const {offset} = await response.json();
+    return offset === 1 ? true : offset === 0 ? false : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+async function requireWebman() {
+  const active = await checkWebman();
+  webmanNote.hidden = active === true;
+  if (active) return true;
+  const message = active === null
+    ? t('PS3’e ulaşılamadığı için webMAN MOD Full kontrol edilemedi. Bağlantınızı kontrol edip tekrar deneyin.',
+        'Could not check webMAN MOD Full on your PS3. Check your connection and try again.')
+    : t('Bu işlem için webMAN MOD Full etkin olmalı. Böylece PKG dosyalarını tek tıkla kurabilir, ISO dosyalarını disk olarak takabilirsiniz.',
+        'Enable webMAN MOD Full to install PKG files in one click and mount ISO files as discs.');
+  await ask(t('Otomatik kurulum', 'Automatic installation'),
+            message + '\n\n' + webmanGuide(), [[false, t('Kapat', 'Close')]], true);
+  return false;
 }
 paintLanguage();
-checkWebman();
+byId('install-heading').parentElement.addEventListener('toggle', async event => {
+  if (event.target.open) webmanNote.hidden = (await checkWebman()) === true;
+});
 function select(items) {
   if (busy || !items.length) return;
   selected = Array.from(items);
@@ -251,7 +291,6 @@ function select(items) {
   progress.hidden = true;
   status.textContent = '';
   refreshAutomatic();
-  checkWebman();
 }
 choose.onclick = () => files.click();
 files.onchange = () => { select(files.files); files.value = ''; };
@@ -329,9 +368,9 @@ function playPrompt() {
     sound.stop(start+.07);
   } catch {}
 }
-function ask(title, message, choices) {
+function ask(title, message, choices, info = false) {
   const dialog = document.createElement('dialog');
-  dialog.className = 'file-dialog';
+  dialog.className = info ? 'file-dialog install-info' : 'file-dialog';
   dialog.setAttribute('aria-labelledby','file-dialog-title');
   dialog.setAttribute('aria-describedby','file-dialog-message');
   const heading = document.createElement('h2');
@@ -357,13 +396,13 @@ function ask(title, message, choices) {
       const button = rowButton(buttons, label, () => finish(value));
       if (value === false || value === 'cancel') {
         cancel = button;
-        button.className = 'cancel';
+        if (!info) button.className = 'cancel';
       }
     }
     dialog.oncancel = event => { event.preventDefault(); cancel?.click(); };
     dialog.showModal();
     cancel?.focus();
-    playPrompt();
+    if (!info) playPrompt();
   });
 }
 function copyName(file, number) {
@@ -471,6 +510,7 @@ function markRow(row, filename, error) {
   }
 }
 async function dispatch(item) {
+  if (!await requireWebman()) return false;
   try {
     const response = await fetch('/api/webman/action', {method:'POST', headers:{'X-Fenix-Id':item.id}});
     if (!response.ok) {
@@ -503,7 +543,7 @@ function showSaved(item) {
   const buttons = document.createElement('div');
   buttons.className = 'file-buttons';
   item.row.appendChild(buttons);
-  if (webman && (isPkg(item.file) || isIso(item.file))) {
+  if (isPkg(item.file) || isIso(item.file)) {
     rowButton(buttons, actionLabel(item.file, false), async () => {
       if (busy) return;
       setBusy(true);
@@ -591,7 +631,7 @@ async function sendItems(items, automatic) {
   }
   status.textContent = ready.length + ' / ' + items.length + t(' dosya gönderildi.',' files sent.');
   const target = ready.find(item => item.file === automatic);
-  if (webman && target && ready.length === items.length) {
+  if (target && ready.length === items.length) {
     setBusy(true);
     if (!await dispatch(target)) setBusy(false);
   }
