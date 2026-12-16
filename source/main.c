@@ -23,6 +23,7 @@
 
 #include "gfx.h"
 #include "net_io.h"
+#include "boot_trace.h"
 #include "qr.h"
 #include "webman.h"
 #include "send_update.h"
@@ -1231,48 +1232,115 @@ static void draw_ui(void)
     }
 }
 
+/* Watch only startup. Never time out an active file transfer. */
+static atomic_uint boot_step;
+static atomic_int boot_done;
+static void boot_write(const char *stage, int flags)
+{
+    int fd;
+    if (!sysFsOpen("/dev_hdd0/game/PSDROP001/USRDIR/boot.log",
+                   SYS_O_WRONLY | SYS_O_CREAT | flags, &fd, NULL, 0)) {
+        u64 written;
+        sysFsWrite(fd, stage, strlen(stage), &written);
+        sysFsWrite(fd, "\n", 1, &written);
+        sysFsClose(fd);
+    }
+}
+
+void boot_mark(const char *stage)
+{
+    unsigned previous = atomic_fetch_add(&boot_step, 1);
+    boot_write(stage, previous ? SYS_O_APPEND : SYS_O_TRUNC);
+}
+
+static void boot_guard(void *arg)
+{
+    (void)arg;
+    unsigned last = 0, idle = 0;
+    while (!atomic_load(&boot_done)) {
+        sys_timer_usleep(250000);
+        unsigned step = atomic_load(&boot_step);
+        if (step != last) { last = step; idle = 0; continue; }
+        if (++idle >= 60 && !atomic_load(&boot_done)) {
+            /* Skip the graphics atexit handler, which may itself wait on a failed flip. */
+            _exit(EXIT_FAILURE);
+        }
+    }
+    sysThreadExit(0);
+}
+
+static bool net_ready, ctl_loaded, ctl_ready;
+static bool init_network(void)
+{
+    /* PSL1GHT netInitialize/netDeinitialize own SYSMODULE_NET. */
+    if (!net_ready) net_ready = netInitialize() == 0;
+    if (net_ready && !ctl_loaded) ctl_loaded = sysModuleLoad(SYSMODULE_NETCTL) == 0;
+    if (ctl_loaded && !ctl_ready) ctl_ready = netCtlInit() == 0;
+    return ctl_ready;
+}
+
 int main(int argc, char *argv[])
 {
     (void)argc;
     (void)argv;
 
+    sysModuleLoad(SYSMODULE_FS);
+    boot_mark("00 main " FENIX_SEND_VERSION);
+    sys_ppu_thread_t guard;
+    if (sysThreadCreate(&guard, boot_guard, NULL, 900, 32768, 0, "fenix_boot"))
+        boot_mark("guard unavailable");
     sysUtilRegisterCallback(SYSUTIL_EVENT_SLOT0, sys_cb, NULL);
-
-    sysModuleLoad(SYSMODULE_NET);
-    sysModuleLoad(SYSMODULE_NETCTL);
-    netInitialize();
-    netCtlInit();
+    boot_mark("01 mutex");
 
     sys_mutex_attr_t mattr;
     sysMutexAttrInitialize(mattr);
-    if (sysMutexCreate(&g_lock, &mattr) != 0) return EXIT_FAILURE;
+    if (sysMutexCreate(&g_lock, &mattr) != 0) { boot_mark("mutex failed"); _exit(EXIT_FAILURE); }
 
     if (!gfx_init("/dev_hdd0/game/PSDROP001/USRDIR/fonts/AtkinsonHyperlegible-Regular.ttf",
              "/dev_hdd0/game/PSDROP001/USRDIR/fonts/AtkinsonHyperlegible-Bold.ttf")) {
-        sysMutexDestroy(g_lock);
-        netCtlTerm();
-        netDeinitialize();
-        return EXIT_FAILURE;
+        boot_mark("graphics failed");
+        _exit(EXIT_FAILURE);
     }
 
+    boot_mark("11 logo");
+    _Static_assert(sizeof(FENIX_LOGO) == 216 * 72 * 4, "unexpected logo size");
     g_fenix_logo = gfx_create_rgba(216, 72, FENIX_LOGO);
+    boot_mark("12 language");
     s32 language = 0;
     sysUtilGetSystemParamInt(SYSUTIL_SYSTEMPARAM_ID_LANG, &language);
     turkish = language == SYSUTIL_LANG_TURKISH;
     FILE *pref = fopen(LANGUAGE_PATH, "rb");
     if (pref) { int c = fgetc(pref); if (c == 0 || c == 1) turkish = c; fclose(pref); }
 
-    refresh_ip();
-    webman_start();
-    update_start();
-    uint64_t check_started = sys_time_get_system_time();
     bool install_tried = false;
     sysFSStat offer;
     webman_prompted = sysFsStat(WEBMAN_PREF, &offer) == 0;
 
+    for (unsigned i = 0; i < 2 && g_running; ++i) {
+        boot_mark(i ? "14 second UI" : "13 first UI");
+        gfx_begin_frame();
+        draw_ui();
+        gfx_end_frame();
+        sysUtilCheckCallback();
+    }
+    boot_mark("15 network");
+    bool probe_started = false;
+    bool check_started_once = false;
+    if (g_running && init_network()) {
+        boot_mark("16 address");
+        refresh_ip();
+        boot_mark("17 webMAN");
+        webman_start();
+        probe_started = true;
+    }
+    if (!g_qr_size) update_allow_offline();
+    uint64_t check_started = sys_time_get_system_time();
+    unsigned online_frames = 0;
+
     padInfo padinfo;
     padData paddata;
     unsigned previous = 0;
+    bool update_ui_logged = false;
     int visible[13] = {-1};
     uint64_t last_frame = 0;
     uint64_t next_network_check = 0;
@@ -1282,11 +1350,21 @@ int main(int argc, char *argv[])
         if (!g_running) break;
         uint64_t now = sys_time_get_system_time();
         if (now - check_started > 7000000) update_allow_offline();
+        if (!check_started_once && update_state() == UPDATE_CHECKING &&
+            probe_started && webman_stopped()) {
+            check_started_once = true;
+            boot_mark("18 update");
+            update_start();
+        }
         int update = update_state();
         bool network_changed = false;
         if (update == UPDATE_NONE && now >= next_network_check) {
             next_network_check = now + 2000000;
-            network_changed = refresh_ip();
+            if (init_network()) {
+                if (!probe_started) { webman_start(); probe_started = true; }
+                network_changed = refresh_ip();
+            }
+            if (!online_frames) boot_mark("19 listeners");
             bool failed = g_qr_size > 0 && !g_listening && !start_listening();
             network_changed |= failed != g_listener_failed;
             g_listener_failed = failed;
@@ -1341,16 +1419,32 @@ int main(int argc, char *argv[])
         sysMutexUnlock(g_lock);
         now = sys_time_get_system_time();
         if (state[7] == UPDATE_CHECKING) state[10] = (int)(now / 100000 % 12);
-        if (network_changed || memcmp(state, visible, sizeof(state)) || now - last_frame >= (scrolling_name ? 33333 : 1000000)) {
+        if ((update == UPDATE_NONE && online_frames < 2) || network_changed ||
+            memcmp(state, visible, sizeof(state)) || now - last_frame >= (scrolling_name ? 33333 : 1000000)) {
+            if (!online_frames && update == UPDATE_NONE) boot_mark("20 receiver UI");
             gfx_begin_frame();
             draw_ui();
             gfx_end_frame();
+            /* Downloads and installation prompts can last much longer than 15 seconds. */
+            if (update != UPDATE_NONE && update != UPDATE_CHECKING) {
+                if (!update_ui_logged) {
+                    boot_mark("19 update UI ready");
+                    update_ui_logged = true;
+                } else {
+                    atomic_fetch_add(&boot_step, 1);
+                }
+            }
+            if (update == UPDATE_NONE && online_frames < 2 && ++online_frames == 2) {
+                boot_mark(g_listening ? "21 ready" : "21 ready offline");
+                atomic_store(&boot_done, 1);
+            }
             memcpy(visible, state, sizeof(state));
             last_frame = now;
         }
         sys_timer_usleep(16000);
     }
 
+    atomic_store(&boot_done, 1);
     g_stopping = 1;
     g_listening = 0;
     update_cancel();
@@ -1358,7 +1452,7 @@ int main(int argc, char *argv[])
     uint64_t exit_deadline = fenix_net_deadline(650);
     while (!listeners_stopped() || !update_stopped() || !webman_stopped()) {
         /* The system resolver can outlive our sockets. Let process teardown reclaim it. */
-        if (sys_time_get_system_time() >= exit_deadline) return 0;
+        if (sys_time_get_system_time() >= exit_deadline) _exit(EXIT_SUCCESS);
         sys_timer_usleep(5000);
     }
     join_listeners();
@@ -1375,9 +1469,9 @@ int main(int argc, char *argv[])
     if (g_fenix_logo) gfx_free_texture(g_fenix_logo);
     gfx_shutdown();
     sysMutexDestroy(g_lock);
-    netCtlTerm();
-    netDeinitialize();
-    sysModuleUnload(SYSMODULE_NETCTL);
-    sysModuleUnload(SYSMODULE_NET);
+    if (ctl_ready) netCtlTerm();
+    if (ctl_loaded) sysModuleUnload(SYSMODULE_NETCTL);
+    if (net_ready) netDeinitialize();
+    sysModuleUnload(SYSMODULE_FS);
     return 0;
 }

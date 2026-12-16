@@ -1,7 +1,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
-#define FENIX_SEND_VERSION "01.10"
+#define FENIX_SEND_VERSION "01.11"
 enum { UPDATE_CHECKING, UPDATE_NONE, UPDATE_FETCHING, UPDATE_READY, UPDATE_FAILED, UPDATE_HANDOFF };
 void update_start(void);
 void update_allow_offline(void);

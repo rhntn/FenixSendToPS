@@ -1,5 +1,6 @@
 #include <ya2d/ya2d_main.h>
 #include <stdint.h>
+#include "boot_trace.h"
 
 enum {
     FENIX_DYNAMIC_TEXTURE_BYTES = 4 * 1024 * 1024,
@@ -22,13 +23,16 @@ _Static_assert(FENIX_TEXTURE_BYTES <= YA2D_RSX_TEXTURE_MEMORY,
     {
         if(ya2d_inited) return 1;
         
+		boot_mark("02 pad init");
 		if (ioPadInit(7) != 0) return 0;
+		boot_mark("03 tiny3d init");
 	//Tiny 3D
 			if (tiny3d_Init(YA2D_VERTEX_BUFFER_MEMORY) < 0) { ioPadEnd(); return 0; }
 			tiny3d_UserViewport(1, 0, 0, // 2D position
 				(float) (Video_Resolution.width / 848.0f),  (float) (Video_Resolution.height / 512.0f),   // 2D scale
 				(float) (Video_Resolution.width / 1920.0f), (float) (Video_Resolution.height / 1080.0f)); // 3D scale
 			
+			boot_mark("04 texture pool");
 			ya2d_textureMem = tiny3d_AllocTexture(FENIX_TEXTURE_BYTES);
 			if (!ya2d_textureMem) { tiny3d_Exit(); ioPadEnd(); return 0; }
 			ya2d_texturePointer = ya2d_textureMem;
@@ -45,7 +49,6 @@ _Static_assert(FENIX_TEXTURE_BYTES <= YA2D_RSX_TEXTURE_MEMORY,
 				SetFontSize(8, 12);
 
 		//Load modules
-			sysModuleLoad(SYSMODULE_FS);
 			sysModuleLoad(SYSMODULE_PNGDEC);
 			sysModuleLoad(SYSMODULE_JPGDEC);
 			
@@ -59,7 +62,6 @@ _Static_assert(FENIX_TEXTURE_BYTES <= YA2D_RSX_TEXTURE_MEMORY,
 		ioPadEnd();
 		tiny3d_Exit();
 		//Unload modules
-			sysModuleUnload(SYSMODULE_FS);
 			sysModuleUnload(SYSMODULE_PNGDEC);
 			sysModuleUnload(SYSMODULE_JPGDEC);
 			ya2d_inited = 0;

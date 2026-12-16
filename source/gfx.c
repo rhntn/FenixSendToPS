@@ -1,5 +1,6 @@
 /* Rendering layer: tiny3d (via ya2d init) + FreeType glyph cache with real metrics. */
 #include "gfx.h"
+#include "boot_trace.h"
 #include "arabic.h"
 #include "bytes.h"
 #include <tiny3d.h>
@@ -10,6 +11,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <sys/mutex.h>
+#include <sysutil/sysutil.h>
 
 #define GLYPH_SLOT   64
 #define GLYPH_SLOTS  384
@@ -33,6 +35,8 @@ static FenixBytes store_font;
 static bool store_font_hd;
 enum { STORE_CONTROL_COUNT = 8, STORE_TILE = 64, STORE_ICON_COUNT = 15 };
 static texture_t store_icons[STORE_ICON_COUNT];
+static ya2d_Texture ui_slots[STORE_ICON_COUNT + 1];
+static unsigned ui_used;
 static glyph_t glyphs[GLYPH_SLOTS];
 static int16_t hash_tab[HASH_SIZE];
 static uint64_t frame_no = 1;
@@ -78,6 +82,21 @@ static bool load_store_font(const char *path)
 int gfx_init(const char *font_regular, const char *font_bold)
 {
     if (!ya2d_init()) return 0;
+    /* Exercise both buffers without font files, image textures or network calls. */
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        boot_mark(pass ? "06 second frame" : "05a begin first frame");
+        gfx_begin_frame();
+        if (!pass) boot_mark("05d background");
+        gfx_rect(0, 0, SCR_W, SCR_H, RGBA8(30, 27, 38, 255));
+        if (!pass) boot_mark("05e progress bar");
+        gfx_rect(344, 253, 160, 6, RGBA8(67, 57, 77, 255));
+        gfx_rect(344, 253, 40 + pass * 40, 6, RGBA8(255, 174, 120, 255));
+        if (!pass) boot_mark("05f submit first flip");
+        gfx_end_frame();
+        if (!pass) boot_mark("05g flip returned");
+        sysUtilCheckCallback();
+    }
+    boot_mark("07 glyph pool");
     {
         sys_mutex_attr_t a;
         memset(&a, 0, sizeof(a));
@@ -109,6 +128,7 @@ int gfx_init(const char *font_regular, const char *font_bold)
     ya2d_texturePointer = (u32 *)p;
     for (int i = 0; i < HASH_SIZE; i++) hash_tab[i] = -1;
 
+    boot_mark("08 freetype");
     if (FT_Init_FreeType(&ft) != 0) { gfx_shutdown(); return 0; }
     face_ok[0] = (FT_New_Face(ft, font_regular, 0, &face[0]) == 0);
     face_ok[1] = (FT_New_Face(ft, font_bold, 0, &face[1]) == 0);
@@ -120,16 +140,20 @@ int gfx_init(const char *font_regular, const char *font_bold)
         face[1] = face[0]; face_ok[1] = face_ok[0];
     }
     if (!face_ok[0]) { gfx_shutdown(); return 0; }
+    boot_mark("09 font atlas");
     store_font_hd = Video_Resolution.width == 1920 && Video_Resolution.height == 1080 &&
         load_store_font("/dev_hdd0/game/PSDROP001/USRDIR/fonts/fenix-font-1080.fnt");
     if (!store_font_hd) load_store_font("/dev_hdd0/game/PSDROP001/USRDIR/fonts/fenix-font.fnt");
+    boot_mark("10 icons");
     load_store_icons();
     return 1;
 }
 
 void gfx_begin_frame(void)
 {
+    if (frame_no == 1) boot_mark("05b tiny3d clear");
     ya2d_screenClear();
+    if (frame_no == 1) boot_mark("05c projection");
     ya2d_screenBeginDrawing();
     zc = 60000.0f;
 }
@@ -188,9 +212,9 @@ void gfx_shutdown(void)
 {
     if (shot_thr_on) { u64 rv; sysThreadJoin(shot_thr, &rv); shot_thr_on = 0; }
     for (unsigned i = 0; i < STORE_ICON_COUNT; ++i) {
-        if (store_icons[i]) gfx_free_texture(store_icons[i]);
         store_icons[i] = NULL;
     }
+    ui_used = 0;
     free((void *)store_font.data);
     store_font = (FenixBytes){0};
     if (face_ok[0]) FT_Done_Face(face[0]);
@@ -451,12 +475,26 @@ uint8_t *gfx_texture_data(texture_t t) { return t ? (uint8_t *)t->data : NULL; }
 
 texture_t gfx_create_rgba(int w, int h, const uint8_t *rgba)
 {
-    texture_t t = gfx_create_argb(w, h);
-    if (!t) return NULL;
-    uint8_t *d = (uint8_t *)t->data;
+    /* Fixed, read-only UI assets share the checked static pool with glyphs.
+       Avoid YA2D's unchecked malloc/valloc path and byte stores into RSX. */
+    if (ui_used >= STORE_ICON_COUNT + 1 || !rgba || w < 1 || h < 1 || w > 256 || h > 128)
+        return NULL;
+    uintptr_t base = (uintptr_t)ya2d_textureMem;
+    uintptr_t addr = ((uintptr_t)ya2d_texturePointer + 127) & ~(uintptr_t)127;
+    unsigned pitch = ((unsigned)w * 4 + 255u) & ~255u;
+    size_t bytes = (size_t)pitch * h;
+    if (!base || addr < base || bytes > YA2D_RSX_STATIC_MEMORY_SIZE ||
+        addr - base > YA2D_RSX_STATIC_MEMORY_SIZE - bytes) return NULL;
+    texture_t t = &ui_slots[ui_used++];
+    *t = (ya2d_Texture){.imageWidth = w, .imageHeight = h, .textureWidth = w, .textureHeight = h,
+        .rowBytes = pitch, .dataLength = bytes, .data = (void *)addr, .format = TINY3D_TEX_FORMAT_A8R8G8B8,
+        .textureOffset = tiny3d_TextureOffset((void *)addr), .hasAlpha = 1};
+    ya2d_texturePointer = (u32 *)(addr + bytes);
     for (int y = 0; y < h; y++) {
-        uint8_t *o = d + (size_t)y * t->rowBytes; const uint8_t *s = rgba + (size_t)y * w * 4;
-        for (int x = 0; x < w; x++, o += 4, s += 4) { o[0] = s[3]; o[1] = s[0]; o[2] = s[1]; o[3] = s[2]; }
+        volatile uint32_t *dst = (volatile uint32_t *)(addr + (size_t)y * pitch);
+        const uint8_t *s = rgba + (size_t)y * w * 4;
+        for (int x = 0; x < w; ++x, s += 4)
+            dst[x] = ((uint32_t)s[3] << 24) | ((uint32_t)s[0] << 16) | ((uint32_t)s[1] << 8) | s[2];
     }
     return t;
 }
@@ -499,6 +537,7 @@ void gfx_texture(texture_t t, float x, float y, float w, float h, uint32_t tint)
 
 void gfx_free_texture(texture_t t)
 {
+    for (unsigned i = 0; i < ui_used; ++i) if (t == &ui_slots[i]) return;
     if (t) { TL(); ya2d_freeTexture(t); TU(); }
 }
 
