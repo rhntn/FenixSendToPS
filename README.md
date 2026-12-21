@@ -6,7 +6,7 @@
 
 PS3 cihazınıza kolayca dosya aktarın.
 
-[Son sürümü indir](https://github.com/rhntn/FenixSendToPS/releases/latest)
+[<img width="13" alt="download" src="https://github.com/user-attachments/assets/10df4242-8c9a-44a4-88d2-9dd202086136" />  Son sürümü indir](https://github.com/rhntn/FenixSendToPS/releases/latest)
 
 Fenix Send to PS ile aynı ağa bağlı telefon, tablet veya bilgisayarınızdan PS3’e dosya gönderebilirsiniz.
 
@@ -29,7 +29,7 @@ Fenix Send to PS ile aynı ağa bağlı telefon, tablet veya bilgisayarınızdan
 
 Easily transfer files to your PS3 device.
 
-[Download the latest release](https://github.com/rhntn/FenixSendToPS/releases/latest)
+[<img width="13" alt="download" src="https://github.com/user-attachments/assets/10df4242-8c9a-44a4-88d2-9dd202086136" />  Download the latest release](https://github.com/rhntn/FenixSendToPS/releases/latest)
 
 Use Fenix Send to PS to send files to your PS3 from a phone, tablet, or computer on the same network.
 
